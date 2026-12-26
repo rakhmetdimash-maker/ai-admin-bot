@@ -1,0 +1,621 @@
+"""Code-level validators for phone, service, prices, preferred time, and RU/KZ booking phrases."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Literal
+
+from core.schemas import Language, LeadData
+from services.knowledge_base import KnowledgeBaseData, PriceItem, WorkHours
+
+# --- Language heuristics (used only for technical fallbacks when LLM fails) ---
+
+_KZ_SPECIFIC_CHARS = set("әғқңөұүһіӘҒҚҢӨҰҮҺІ")
+_KZ_KEYWORDS = (
+    "сәлем",
+    "салем",
+    "қанша",
+    "канша",
+    "қайда",
+    "жазыл",
+    "рахмет",
+    "керек",
+    "ертең",
+    "бүгін",
+    "кешке",
+    "сағат",
+)
+
+
+def guess_language(text: str) -> Language:
+    if any(ch in _KZ_SPECIFIC_CHARS for ch in text):
+        return "kz"
+    lowered = text.lower()
+    if any(word in lowered for word in _KZ_KEYWORDS):
+        return "kz"
+    return "ru"
+
+
+# --- Phone validation & extraction (Kazakhstan +7 7XX / 8 7XX) ---
+
+_PHONE_CANDIDATE_RE = re.compile(r"(?:\+?7|8)?[\s\-()]*7\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}")
+
+
+def normalize_kz_phone(raw: str | None) -> str | None:
+    """Validate and normalize a Kazakhstan phone number to `+77XXXXXXXXX`."""
+    if not raw:
+        return None
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) == 10 and digits.startswith("7"):
+        digits = "7" + digits
+    elif len(digits) == 11 and digits.startswith("8"):
+        digits = "7" + digits[1:]
+    if len(digits) != 11 or not digits.startswith("77"):
+        return None
+    # Reject obviously fake repeated digits like +77000000000 or +77777777777
+    subscriber = digits[2:]
+    if len(set(subscriber)) <= 2:
+        return None
+    return f"+{digits}"
+
+
+def extract_phone_from_text(text: str) -> str | None:
+    for match in _PHONE_CANDIDATE_RE.finditer(text or ""):
+        normalized = normalize_kz_phone(match.group(0))
+        if normalized:
+            return normalized
+    return None
+
+
+# --- Service matching against Knowledge Base ---
+
+_TOKEN_RE = re.compile(r"[a-zа-яёәғқңөұүһі0-9]+", re.IGNORECASE)
+_STOP_TOKENS = {
+    "на",
+    "в",
+    "и",
+    "по",
+    "для",
+    "от",
+    "до",
+    "с",
+    "за",
+    "авто",
+    "машину",
+    "машины",
+    "кузов",
+    "кузова",
+    "салон",
+    "салона",
+    "және",
+    "мен",
+    "бен",
+    "пен",
+    "көлік",
+}
+
+_SERVICE_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "полировк": ("полиров", "жылтырат"),
+    "химчистк": ("химчист", "химиялық", "тазалау"),
+    "керамик": ("керамик", "керамика"),
+    "пленк": ("пленк", "плёнк", "бронепл", "антиграв"),
+    "мойк": ("мойк", "жуу", "детейлинг"),
+    "фар": ("фар", "фара"),
+    "антидожд": ("антидожд", "антижаңбыр", "стекл", "стёкл", "әйнек"),
+    "двигател": ("двигател", "мотор", "қозғалтқыш"),
+    "озонир": ("озон", "запах", "иіс"),
+}
+
+
+def _stem_tokens(text: str) -> set[str]:
+    tokens = {t.lower() for t in _TOKEN_RE.findall(text or "") if len(t) >= 3}
+    tokens -= _STOP_TOKENS
+    expanded = set(tokens)
+    for canonical, variants in _SERVICE_SYNONYMS.items():
+        if any(any(t.startswith(v) for v in variants) for t in tokens):
+            expanded.add(canonical)
+    return expanded
+
+
+def match_service_in_kb(service_name: str | None, kb: KnowledgeBaseData) -> PriceItem | None:
+    """Match client/LLM service name to a real item in the Knowledge Base."""
+    if not service_name or not service_name.strip():
+        return None
+    cleaned = service_name.strip().lower()
+
+    # 1. Exact or strong substring match
+    for item in kb.prices:
+        for candidate in (item.service_ru, item.service_kz):
+            cand_l = candidate.strip().lower()
+            if not cand_l:
+                continue
+            if cleaned == cand_l or cleaned in cand_l or cand_l in cleaned:
+                return item
+
+    # 2. Stem/synonym overlap match
+    query_tokens = _stem_tokens(cleaned)
+    if not query_tokens:
+        return None
+
+    best_item: PriceItem | None = None
+    best_score = 0
+    for item in kb.prices:
+        item_tokens = _stem_tokens(f"{item.service_ru} {item.service_kz}")
+        overlap = len(query_tokens & item_tokens)
+        # Prefer specific matches (e.g. "полировка фар" over generic "полировка кузова")
+        if overlap > best_score:
+            best_score = overlap
+            best_item = item
+
+    return best_item if best_score >= 1 else None
+
+
+# --- Preferred time validation (past date/time & outside KB work hours) ---
+
+_MONTHS_MAP: dict[str, int] = {
+    # Russian
+    "январ": 1,
+    "феврал": 2,
+    "март": 3,
+    "апрел": 4,
+    "ма": 5,
+    "июн": 6,
+    "июл": 7,
+    "август": 8,
+    "сентябр": 9,
+    "октябр": 10,
+    "ноябр": 11,
+    "декабр": 12,
+    # Kazakh
+    "қаңтар": 1,
+    "кандар": 1,
+    "ақпан": 2,
+    "акпан": 2,
+    "наурыз": 3,
+    "сәуір": 4,
+    "сауір": 4,
+    "мамыр": 5,
+    "маусым": 6,
+    "шілде": 7,
+    "шилде": 7,
+    "тамыз": 8,
+    "қыркүйек": 9,
+    "кыркүйек": 9,
+    "қазан": 10,
+    "казан": 10,
+    "қараша": 11,
+    "караша": 11,
+    "желтоқсан": 12,
+    "желтоксан": 12,
+}
+
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_DMY_DATE_RE = re.compile(r"\b(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\b")
+_WORD_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+([а-яёәғқңөұүһі]{3,12})\b",
+    re.IGNORECASE,
+)
+_HHMM_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+_RU_HOUR_RE = re.compile(
+    r"(?:\bв\s+|к\s+|около\s+|после\s+|с\s+)?\b([01]?\d|2[0-3])\s*(?:час\w*|ч\.?|\s+(утра|вечера|дня|ночи))\b",
+    re.IGNORECASE,
+)
+_RU_BARE_AT_HOUR_RE = re.compile(r"\b(?:в|к|после)\s+([01]?\d|2[0-3])\b", re.IGNORECASE)
+_KZ_HOUR_RE = re.compile(
+    r"(?:сағат\s+([01]?\d|2[0-3])|\b([01]?\d|2[0-3])\s*[-]?\s*(?:де|да|те|та|ке|қа|ге|ға)\b)",
+    re.IGNORECASE,
+)
+_PAST_WORDS_RE = re.compile(
+    r"\b(вчера|позавчера|кеше|алдыңғы\s+күні|прошл\w+|өткен\s+апта\w*)\b",
+    re.IGNORECASE,
+)
+_NIGHT_WORDS_RE = re.compile(
+    r"\b(ночью|полночь|в\s+полночь|түнде|түн\s+ортасында)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class TimeValidationResult:
+    is_valid: bool
+    reason: Literal["ok", "in_past", "outside_hours"] = "ok"
+    message_ru: str = ""
+    message_kz: str = ""
+
+
+def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
+    """Return `(parsed_date, explicit_past_word)`."""
+    if _PAST_WORDS_RE.search(text):
+        return today - timedelta(days=1), True
+
+    lowered = text.lower()
+    if any(w in lowered for w in ("послезавтра", "бүрсігүні", "бурсигуни")):
+        return today + timedelta(days=2), False
+    if any(w in lowered for w in ("завтра", "ертең", "ертен")):
+        return today + timedelta(days=1), False
+    if any(w in lowered for w in ("сегодня", "бүгін", "бугин")):
+        return today, False
+
+    m_iso = _ISO_DATE_RE.search(text)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))), False
+        except ValueError:
+            pass
+
+    m_dmy = _DMY_DATE_RE.search(text)
+    if m_dmy:
+        day_val, month_val = int(m_dmy.group(1)), int(m_dmy.group(2))
+        year_raw = m_dmy.group(3)
+        year_val = today.year
+        if year_raw:
+            year_val = int(year_raw) + (2000 if len(year_raw) == 2 else 0)
+        try:
+            candidate = date(year_val, month_val, day_val)
+            if not year_raw and (today - candidate).days > 180:
+                candidate = date(year_val + 1, month_val, day_val)
+            return candidate, False
+        except ValueError:
+            pass
+
+    for m_word in _WORD_DATE_RE.finditer(text):
+        day_val = int(m_word.group(1))
+        month_word = m_word.group(2).lower()
+        for prefix, month_num in _MONTHS_MAP.items():
+            if month_word.startswith(prefix):
+                if prefix == "ма" and not month_word.startswith(("мая", "май", "мае")):
+                    continue
+                try:
+                    candidate = date(today.year, month_num, day_val)
+                    if (today - candidate).days > 180:
+                        candidate = date(today.year + 1, month_num, day_val)
+                    return candidate, False
+                except ValueError:
+                    break
+
+    return None, False
+
+
+def _parse_time_component(text: str) -> tuple[int, int] | None:
+    """Extract `(hour, minute)` if a clock time is mentioned."""
+    lowered = text.lower()
+    m_hhmm = _HHMM_RE.search(text)
+    if m_hhmm:
+        h, m = int(m_hhmm.group(1)), int(m_hhmm.group(2))
+        if h <= 11 and any(w in lowered for w in ("вечер", "кешк")):
+            h += 12
+        return h, m
+
+    m_ru = _RU_HOUR_RE.search(text)
+    if m_ru:
+        h = int(m_ru.group(1))
+        period = (m_ru.group(2) or "").lower()
+        if period in ("вечера", "дня") and 1 <= h <= 11:
+            h += 12
+        elif period == "ночи" and h == 12:
+            h = 0
+        elif period == "ночи" and 1 <= h <= 5:
+            pass
+        elif not period and h <= 11 and any(w in lowered for w in ("вечер", "кешк")):
+            h += 12
+        return h, 0
+
+    m_bare = _RU_BARE_AT_HOUR_RE.search(text)
+    if m_bare:
+        h = int(m_bare.group(1))
+        if h <= 11 and any(w in lowered for w in ("вечер", "кешк")):
+            h += 12
+        return h, 0
+
+    m_kz = _KZ_HOUR_RE.search(text)
+    if m_kz:
+        h = int(m_kz.group(1) or m_kz.group(2))
+        if h <= 11 and any(w in lowered for w in ("кешк", "вечер", "түстен кейін")):
+            h += 12
+        return h, 0
+
+    return None
+
+
+def validate_preferred_time(
+    raw_time: str | None,
+    now: datetime,
+    work_hours: WorkHours | None,
+) -> TimeValidationResult:
+    """Validate that `preferred_time` is neither in the past nor outside KB working hours."""
+    if not raw_time or not raw_time.strip():
+        return TimeValidationResult(is_valid=True)
+
+    text = raw_time.strip()
+    lowered = text.lower()
+    hours_label = work_hours.format_range() if work_hours else "графику работы студии"
+
+    parsed_date, is_past_word = _parse_date_component(text, now.date())
+    parsed_clock = _parse_time_component(text)
+
+    # 1. Explicitly past date or relative past word
+    if is_past_word or (parsed_date is not None and parsed_date < now.date()):
+        return TimeValidationResult(
+            is_valid=False,
+            reason="in_past",
+            message_ru=(
+                f"Указанное время уже прошло. Подскажите, пожалуйста, другую удобную дату и время "
+                f"(мы работаем {hours_label})."
+            ),
+            message_kz=(
+                f"Көрсетілген уақыт өтіп кеткен. Басқа ыңғайлы күн мен уақытты жазыңызшы "
+                f"(жұмыс уақытымыз: {hours_label})."
+            ),
+        )
+
+    # 2. Check weekday against KB work_hours
+    if parsed_date is not None and work_hours is not None:
+        if parsed_date.weekday() not in work_hours.open_weekdays:
+            return TimeValidationResult(
+                is_valid=False,
+                reason="outside_hours",
+                message_ru=(
+                    f"В выбранный день студия не работает. Выберите, пожалуйста, другое время "
+                    f"в рамках нашего графика ({work_hours.raw_text_ru or hours_label})."
+                ),
+                message_kz=(
+                    f"Таңдалған күні студия жұмыс істемейді. Жұмыс кестесіне сәйкес басқа уақыт таңдаңызшы "
+                    f"({work_hours.raw_text_kz or hours_label})."
+                ),
+            )
+
+    # 3. Check explicit night words against KB work_hours
+    if _NIGHT_WORDS_RE.search(text) and work_hours is not None:
+        if work_hours.close_hour <= 22:
+            return TimeValidationResult(
+                is_valid=False,
+                reason="outside_hours",
+                message_ru=(
+                    f"Ночью студия не работает — наш график {hours_label}. "
+                    f"Подскажите, пожалуйста, другое удобное время."
+                ),
+                message_kz=(
+                    f"Түнде студия жұмыс істемейді — жұмыс уақытымыз {hours_label}. "
+                    f"Басқа ыңғайлы уақытты жазыңызшы."
+                ),
+            )
+
+    # 4. Check clock time against KB work_hours & current time (if today)
+    if parsed_clock is not None:
+        hour, minute = parsed_clock
+        total_min = hour * 60 + minute
+        if work_hours is not None:
+            if total_min < work_hours.open_minutes or total_min >= work_hours.close_minutes:
+                return TimeValidationResult(
+                    is_valid=False,
+                    reason="outside_hours",
+                    message_ru=(
+                        f"Это время вне нашего графика работы ({hours_label}). "
+                        f"Подскажите, пожалуйста, другое удобное время."
+                    ),
+                    message_kz=(
+                        f"Бұл уақыт жұмыс кестесінен тыс ({hours_label}). "
+                        f"Басқа ыңғайлы уақытты таңдаңызшы."
+                    ),
+                )
+
+        if parsed_date == now.date():
+            candidate_dt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if candidate_dt <= now:
+                return TimeValidationResult(
+                    is_valid=False,
+                    reason="in_past",
+                    message_ru=(
+                        f"Сегодня время {hour:02d}:{minute:02d} уже прошло. "
+                        f"Выберите, пожалуйста, более позднее время сегодня (до {hours_label.split('–')[-1]}) "
+                        f"или другой день."
+                    ),
+                    message_kz=(
+                        f"Бүгінгі {hour:02d}:{minute:02d} уақыты өтіп кетті. "
+                        f"Бүгінге кейінірек уақыт немесе басқа күн таңдаңызшы (жұмыс уақыты: {hours_label})."
+                    ),
+                )
+    elif parsed_date == now.date():
+        # No exact clock time, check coarse period for today
+        now_min = now.hour * 60 + now.minute
+        if work_hours is not None and now_min >= work_hours.close_minutes:
+            return TimeValidationResult(
+                is_valid=False,
+                reason="in_past",
+                message_ru=(
+                    f"Сегодня рабочий день уже завершён (работаем {hours_label}). "
+                    f"Подскажите, пожалуйста, удобное время на завтра или другой день."
+                ),
+                message_kz=(
+                    f"Бүгінгі жұмыс күні аяқталды (жұмыс уақыты: {hours_label}). "
+                    f"Ертеңге немесе басқа күнге ыңғайлы уақыт жазыңызшы."
+                ),
+            )
+        if any(w in lowered for w in ("утром", "таңертең", "танертен")) and now.hour >= 12:
+            return TimeValidationResult(
+                is_valid=False,
+                reason="in_past",
+                message_ru=(
+                    f"Сегодняшнее утро уже прошло. Подскажите, пожалуйста, другое время "
+                    f"(работаем {hours_label})."
+                ),
+                message_kz=(
+                    f"Бүгінгі таң өтіп кетті. Басқа ыңғайлы уақытты жазыңызшы "
+                    f"(жұмыс уақыты: {hours_label})."
+                ),
+            )
+        if any(w in lowered for w in ("днём", "днем", "күндіз", "кундиз")) and now.hour >= 18:
+            return TimeValidationResult(
+                is_valid=False,
+                reason="in_past",
+                message_ru=(
+                    f"Дневное время сегодня уже прошло. Подскажите, пожалуйста, другое время "
+                    f"(работаем {hours_label})."
+                ),
+                message_kz=(
+                    f"Бүгінгі күндізгі уақыт өтіп кетті. Басқа ыңғайлы уақытты жазыңызшы "
+                    f"(жұмыс уақыты: {hours_label})."
+                ),
+            )
+
+    return TimeValidationResult(is_valid=True)
+
+
+# --- Price verification against Knowledge Base ---
+
+_PRICE_IN_REPLY_RE = re.compile(
+    r"(?:(?:от|стоит|цена|бағасы|прайс\w*)\s+)?(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{4,7})\s*(?:₸|(?:тг\.?|тенге|теңге|kzt)(?![a-zа-яёәғқңөұүһі]))"
+    r"|\b(\d{1,3})\s*(?:тыс\.?|мың)(?![a-zа-яёәғқңөұүһі])(?:\s*(?:₸|тг\.?|тенге|теңге|kzt))?",
+    re.IGNORECASE,
+)
+
+
+def validate_prices_in_reply(
+    reply_text: str, kb: KnowledgeBaseData
+) -> tuple[bool, list[int]]:
+    """Verify every KZT price mentioned in `reply_text` exists in `kb`."""
+    allowed = kb.allowed_prices_kzt()
+    unauthorized: list[int] = []
+
+    for match in _PRICE_IN_REPLY_RE.finditer(reply_text or ""):
+        raw_full, raw_thousands = match.group(1), match.group(2)
+        if raw_full:
+            val = int(re.sub(r"[\s\u00a0]+", "", raw_full))
+        elif raw_thousands:
+            val = int(raw_thousands) * 1000
+        else:
+            continue
+
+        if val >= 1000 and val not in allowed:
+            unauthorized.append(val)
+
+    return len(unauthorized) == 0, unauthorized
+
+
+# --- RU & KZ "you are booked" confirmation filter ---
+
+_FORBIDDEN_BOOKING_RU_RE = re.compile(
+    r"(?:"
+    r"вы\s+(?:успешно\s+)?записан[ыа]?"
+    r"|мы\s+вас\s+записал[и]?"
+    r"|запись\s+(?:успешно\s+)?(?:подтвержден[ао]|оформлен[ао]|завершен[ао])"
+    r"|бронь\s+(?:успешно\s+)?(?:подтвержден[ао]|оформлен[ао])"
+    r"|время\s+(?:успешно\s+)?забронирован[оа]"
+    r"|слот\s+забронирован"
+    r"|место\s+забронирован[оа]"
+    r")",
+    re.IGNORECASE,
+)
+
+_FORBIDDEN_BOOKING_KZ_RE = re.compile(
+    r"(?:"
+    r"сіз\s+(?:сәтті\s+)?жазылдыңыз"
+    r"|сиз\s+(?:сатти\s+)?жазылдыныз"
+    r"|біз\s+сізді\s+жаздық"
+    r"|жазылу(?:ыңыз)?\s+(?:сәтті\s+)?расталды"
+    r"|жазылып\s+қойдыңыз"
+    r"|бронь\s+(?:сәтті\s+)?(?:расталды|жасалды)"
+    r"|орын\s+брондалды"
+    r"|уақыт\s+брондалды"
+    r")",
+    re.IGNORECASE,
+)
+
+_SAFE_CONFIRMATION_RU = (
+    "Ваша заявка принята и передана менеджеру — он свяжется с вами для подтверждения времени."
+)
+_SAFE_CONFIRMATION_KZ = (
+    "Өтініміңіз қабылданып, менеджерге жіберілді — ол сізбен хабарласып, уақытты растайды."
+)
+
+
+def sanitize_booking_confirmation(reply_text: str, lang: Language) -> tuple[str, bool]:
+    """Replace forbidden 'you are booked' statements in RU/KZ with manager-confirmation text."""
+    if not reply_text:
+        return reply_text, False
+
+    has_ru = bool(_FORBIDDEN_BOOKING_RU_RE.search(reply_text))
+    has_kz = bool(_FORBIDDEN_BOOKING_KZ_RE.search(reply_text))
+    if not has_ru and not has_kz:
+        return reply_text, False
+
+    cleaned = reply_text
+    if has_ru:
+        cleaned = _FORBIDDEN_BOOKING_RU_RE.sub(
+            "ваша заявка передана менеджеру для подтверждения",
+            cleaned,
+        )
+    if has_kz:
+        cleaned = _FORBIDDEN_BOOKING_KZ_RE.sub(
+            "өтініміңіз менеджерге растау үшін жіберілді",
+            cleaned,
+        )
+
+    # Ensure manager confirmation is explicitly stated
+    lowered = cleaned.lower()
+    if lang == "kz" and "менеджер" not in lowered:
+        cleaned = f"{cleaned.rstrip('.! ')} — {_SAFE_CONFIRMATION_KZ}"
+    elif lang == "ru" and "менеджер" not in lowered:
+        cleaned = f"{cleaned.rstrip('.! ')} — {_SAFE_CONFIRMATION_RU}"
+
+    return cleaned, True
+
+
+# --- Complete Lead Validation in Code ---
+
+
+@dataclass
+class LeadValidationResult:
+    is_complete: bool
+    missing_fields: list[str] = field(default_factory=list)
+    invalid_fields: list[str] = field(default_factory=list)
+    normalized_phone: str | None = None
+    canonical_service: str | None = None
+    time_validation: TimeValidationResult = field(
+        default_factory=lambda: TimeValidationResult(is_valid=True)
+    )
+
+
+def validate_lead_completeness(
+    draft: LeadData,
+    kb: KnowledgeBaseData,
+    now: datetime,
+) -> LeadValidationResult:
+    """Code-level check of lead completeness: name, valid KZ phone, KB service, valid time."""
+    missing: list[str] = []
+    invalid: list[str] = []
+
+    name = (draft.name or "").strip()
+    if len(re.findall(r"[a-zа-яёәғқңөұүһі]", name, re.IGNORECASE)) < 2:
+        missing.append("name")
+
+    norm_phone = normalize_kz_phone(draft.phone)
+    if not draft.phone or not draft.phone.strip():
+        missing.append("phone")
+    elif not norm_phone:
+        invalid.append("phone")
+
+    matched_service = match_service_in_kb(draft.service, kb)
+    canonical_service = matched_service.service_ru if matched_service else None
+    if not draft.service or not draft.service.strip():
+        missing.append("service")
+    elif not canonical_service:
+        invalid.append("service")
+
+    time_check = validate_preferred_time(draft.preferred_time, now, kb.work_hours)
+    if not draft.preferred_time or not draft.preferred_time.strip():
+        missing.append("preferred_time")
+    elif not time_check.is_valid:
+        invalid.append("preferred_time")
+
+    is_complete = not missing and not invalid
+    return LeadValidationResult(
+        is_complete=is_complete,
+        missing_fields=missing,
+        invalid_fields=invalid,
+        normalized_phone=norm_phone,
+        canonical_service=canonical_service,
+        time_validation=time_check,
+    )
