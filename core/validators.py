@@ -563,6 +563,84 @@ def sanitize_booking_confirmation(reply_text: str, lang: Language) -> tuple[str,
     return cleaned, True
 
 
+# --- RU & KZ premature "lead accepted" filter (when lead is NOT saved yet) ---
+
+_PREMATURE_ACCEPTANCE_RU_RE = re.compile(
+    r"(?:"
+    r"(?:ваша\s+)?заявк[ау](?:\s+[^.!?]{0,80})?\s+(?:успешно\s+)?(?:принят[ао]|оформлен[ао]|создан[ао]|зарегистрирован[ао]|передан[ао]\s+менеджеру)"
+    r"|принял[аи]?\s+(?:вашу\s+)?заявку"
+    r"|передал[аи]?\s+(?:вашу\s+)?заявку\s+менеджеру"
+    r"|менеджер\s+(?:скоро|в\s+ближайшее\s+время)?\s*(?:свяжется|перезвонит)\s+с\s+вами"
+    r")",
+    re.IGNORECASE,
+)
+
+_PREMATURE_ACCEPTANCE_KZ_RE = re.compile(
+    r"(?:"
+    r"өтінім(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:сәтті\s+)?(?:қабылданды|тіркелді|рәсімделді|менеджерге\s+жіберілді)"
+    r"|өтініш(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:қабылданды|тіркелді)"
+    r"|менеджер(?:іміз)?\s+(?:растау\s+үшін\s+)?(?:сізге|сізбен)\s+(?:жақын\s+арада\s+)?(?:хабарласады|байланысады)"
+    r")",
+    re.IGNORECASE,
+)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def has_premature_lead_acceptance(text: str) -> bool:
+    """Return True if `text` claims a lead was already accepted/submitted in RU or KZ."""
+    if not text:
+        return False
+    return bool(
+        _PREMATURE_ACCEPTANCE_RU_RE.search(text)
+        or _PREMATURE_ACCEPTANCE_KZ_RE.search(text)
+    )
+
+
+def sanitize_premature_lead_acceptance(
+    reply_text: str,
+    fallback_prompt: str,
+) -> tuple[str, bool]:
+    """Strip premature 'lead accepted' sentences when a lead has NOT been persisted yet."""
+    if not has_premature_lead_acceptance(reply_text):
+        return reply_text, False
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply_text.strip()) if s.strip()]
+    kept = [s for s in sentences if not has_premature_lead_acceptance(s)]
+    cleaned = " ".join(kept).strip()
+
+    # If stripping removed everything or left only a short greeting without a question/prompt,
+    # append or replace with the code-generated missing-field prompt.
+    has_actionable_prompt = bool(
+        cleaned
+        and (
+            "?" in cleaned
+            or any(
+                kw in cleaned.lower()
+                for kw in (
+                    "укажите",
+                    "напишите",
+                    "подскажите",
+                    "номер",
+                    "телефон",
+                    "имя",
+                    "время",
+                    "жазыңыз",
+                    "жазып",
+                    "нөмір",
+                    "атыңыз",
+                    "уақыт",
+                )
+            )
+        )
+    )
+    if not cleaned:
+        return fallback_prompt, True
+    if not has_actionable_prompt:
+        return f"{cleaned} {fallback_prompt}".strip(), True
+    return cleaned, True
+
+
 # --- Complete Lead Validation in Code ---
 
 

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo
 
 from google import genai
@@ -27,6 +28,7 @@ from core.validators import (
     match_service_in_kb,
     normalize_kz_phone,
     sanitize_booking_confirmation,
+    sanitize_premature_lead_acceptance,
     validate_lead_completeness,
     validate_preferred_time,
     validate_prices_in_reply,
@@ -48,14 +50,36 @@ class LLMClient(Protocol):
     ) -> AgentResponse: ...
 
 
-class GeminiLLMClient:
-    """Production LLM client using `google-genai` Structured Outputs."""
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    """Return True for transient Gemini 429 (rate limit) and 503 (high demand) errors."""
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val in (429, 503):
+            return True
+    msg = str(exc)
+    return any(tok in msg for tok in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
 
-    def __init__(self, api_key: str, model: str = "gemini-3.5-flash-lite") -> None:
-        if not api_key:
+
+class GeminiLLMClient:
+    """Production LLM client using `google-genai` Structured Outputs with 429/503 retries."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-3.5-flash-lite",
+        *,
+        max_retries: int = 2,
+        retry_delay_seconds: float = 3.0,
+        sleep_fn: Callable[[float], None] | None = None,
+        client: Any | None = None,
+    ) -> None:
+        if client is None and not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiLLMClient.")
         self.model = model
-        self.client = genai.Client(api_key=api_key)
+        self.max_retries = max_retries
+        self.retry_delay_seconds = retry_delay_seconds
+        self._sleep = sleep_fn or time.sleep
+        self.client = client if client is not None else genai.Client(api_key=api_key)
 
     def generate(
         self,
@@ -73,16 +97,35 @@ class GeminiLLMClient:
             types.Content(role="user", parts=[types.Part.from_text(text=user_message)])
         )
 
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                response_schema=AgentResponse,
-                temperature=0.2,
-            ),
-        )
+        response = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        response_mime_type="application/json",
+                        response_schema=AgentResponse,
+                        temperature=0.2,
+                    ),
+                )
+                break
+            except Exception as exc:
+                if attempt < self.max_retries and _is_retryable_gemini_error(exc):
+                    delay = self.retry_delay_seconds * (attempt + 1)
+                    logger.warning(
+                        "Transient Gemini error (%s); retry %d/%d in %.1fs",
+                        exc.__class__.__name__,
+                        attempt + 1,
+                        self.max_retries,
+                        delay,
+                    )
+                    self._sleep(delay)
+                    continue
+                raise
+
+        assert response is not None
         if response.parsed is not None:
             if isinstance(response.parsed, AgentResponse):
                 return response.parsed
@@ -414,6 +457,16 @@ class AdminAgent:
             elif "phone" in lead_check.invalid_fields and time_check.is_valid:
                 notes.append("invalid_phone_detected")
                 reply_text = _missing_field_prompt([], ["phone"], lang)
+
+            # Code guard 5: never say "заявка принята" / "өтініміңіз қабылданды" before lead is saved
+            fallback_missing = _missing_field_prompt(
+                lead_check.missing_fields, lead_check.invalid_fields, lang
+            )
+            reply_text, was_premature = sanitize_premature_lead_acceptance(
+                reply_text, fallback_missing
+            )
+            if was_premature:
+                notes.append("premature_lead_acceptance_blocked")
 
             self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
 

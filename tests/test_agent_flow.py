@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from channels.base import format_escalation_alert
-from core.agent import AdminAgent
+from core.agent import AdminAgent, GeminiLLMClient
 from core.memory import ConversationMemory
 from core.schemas import AgentResponse, IncomingMessage, LeadData
 from services.knowledge_base import KnowledgeBaseError, KnowledgeBaseService
@@ -361,3 +361,192 @@ def test_kb_cache_ttl_and_force_reload(tmp_path: Path) -> None:
     assert len(svc.get_kb().prices) == 9
     # Force reload picks up changes immediately
     assert len(svc.reload().prices) == 8
+
+
+def test_dialogue_04_blocks_premature_kz_acceptance_before_lead_saved(tmp_path: Path) -> None:
+    """Case #04: LLM says 'өтініміңіз қабылданды' on turn 1 before name/phone -> blocked by code."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text=(
+                    "Салонды толық химиялық тазалауға ертең сағат 14:00-ге өтініміңіз қабылданды. "
+                    "Менеджеріміз растау үшін сізге жақын арада хабарласады. "
+                    "Атыңыз бен байланыс нөміріңізді жазып жіберіңізші."
+                ),
+                detected_lang="kz",
+                intent="booking",
+                lead_data=LeadData(
+                    service="Салонды толық химиялық тазалау",
+                    preferred_time="ертең сағат 14:00",
+                ),
+                is_lead_complete=False,
+                needs_human=False,
+            ),
+            AgentResponse(
+                reply_text="Рахмет, Айдос! Өтініміңіз қабылданды, менеджер хабарласып уақытты растайды.",
+                detected_lang="kz",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Айдос",
+                    phone="+7 707 555 44 33",
+                    service="Салонды толық химиялық тазалау",
+                    preferred_time="ертең сағат 14:00",
+                ),
+                is_lead_complete=True,
+                needs_human=False,
+            ),
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm)
+
+    r1 = agent.handle_message(
+        IncomingMessage(
+            user_id="1004",
+            text="Салонды толық химиялық тазалауға ертең сағат 14:00-ге өтінім қалдырғым келеді",
+        )
+    )
+    assert r1.lead_created is None
+    assert "қабылданды" not in (r1.reply_text or "").lower()
+    assert "premature_lead_acceptance_blocked" in r1.validation_notes
+    assert len(repo.list_mock_leads()) == 0
+
+    r2 = agent.handle_message(
+        IncomingMessage(user_id="1004", text="Атым Айдос, нөмірім +7 707 555 44 33")
+    )
+    assert r2.lead_created is not None
+    assert r2.lead_created.phone == "+77075554433"
+    assert "қабылданды" in (r2.reply_text or "").lower()
+    assert len(repo.list_mock_leads()) == 1
+
+
+@pytest.mark.parametrize("llm_phone", [None, "12345"])
+def test_dialogue_13_blocks_premature_ru_acceptance_on_invalid_phone(
+    tmp_path: Path, llm_phone: str | None
+) -> None:
+    """Case #13: invalid phone '12345' + LLM says 'Заявка ... принята' -> blocked by code."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text=(
+                    "Тимур, здравствуйте! Заявка на полировку фар завтра в 16:00 принята. "
+                    "Пожалуйста, укажите корректный номер телефона для связи, чтобы менеджер мог подтвердить время."
+                ),
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Тимур",
+                    phone=llm_phone,
+                    service="Полировка фар и оклейка бронеплёнкой",
+                    preferred_time="завтра в 16:00",
+                ),
+                is_lead_complete=False,
+                needs_human=False,
+            )
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm)
+
+    res = agent.handle_message(
+        IncomingMessage(
+            user_id="1013",
+            text="Хочу полировку фар завтра в 16:00, меня зовут Тимур, номер 12345",
+        )
+    )
+    assert res.lead_created is None
+    assert len(repo.list_mock_leads()) == 0
+    reply_l = (res.reply_text or "").lower()
+    assert "принята" not in reply_l
+    assert any(tok in reply_l for tok in ("номер", "телефон", "+7"))
+
+
+def test_gemini_client_retries_503_and_429_twice_then_fallback(tmp_path: Path) -> None:
+    class FakeStatusError(Exception):
+        def __init__(self, code: int, msg: str) -> None:
+            super().__init__(msg)
+            self.code = code
+
+    class FakeResponse:
+        def __init__(self, parsed: AgentResponse) -> None:
+            self.parsed = parsed
+            self.text = None
+
+    class FakeModels:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self._outcomes = list(outcomes)
+            self.calls = 0
+
+        def generate_content(self, **kwargs: Any) -> Any:
+            self.calls += 1
+            nxt = self._outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+    class FakeGenaiClient:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self.models = FakeModels(outcomes)
+
+    ok_resp = AgentResponse(
+        reply_text="Работаем с 09:00 до 21:00.", detected_lang="ru", intent="faq"
+    )
+
+    # 1) Two 503s followed by success -> succeeds on 3rd call (2 retries)
+    sleeps_503: list[float] = []
+    fake_503 = FakeGenaiClient(
+        [
+            FakeStatusError(503, "503 UNAVAILABLE"),
+            FakeStatusError(503, "503 UNAVAILABLE"),
+            FakeResponse(ok_resp),
+        ]
+    )
+    client_503 = GeminiLLMClient(
+        api_key="dummy",
+        max_retries=2,
+        retry_delay_seconds=2.5,
+        sleep_fn=sleeps_503.append,
+        client=fake_503,
+    )
+    out = client_503.generate("sys", [], "График?")
+    assert out.reply_text == ok_resp.reply_text
+    assert fake_503.models.calls == 3
+    assert sleeps_503 == [2.5, 5.0]
+
+    # 2) Three consecutive 429s -> 2 retries then fallback without muting chat
+    sleeps_429: list[float] = []
+    fake_429 = FakeGenaiClient(
+        [
+            FakeStatusError(429, "429 RESOURCE_EXHAUSTED"),
+            FakeStatusError(429, "429 RESOURCE_EXHAUSTED"),
+            FakeStatusError(429, "429 RESOURCE_EXHAUSTED"),
+        ]
+    )
+    client_429 = GeminiLLMClient(
+        api_key="dummy",
+        max_retries=2,
+        retry_delay_seconds=3.0,
+        sleep_fn=sleeps_429.append,
+        client=fake_429,
+    )
+    agent, memory, _ = _make_agent(tmp_path, client_429)  # type: ignore[arg-type]
+    res = agent.handle_message(IncomingMessage(user_id="u_429", text="Привет"))
+    assert fake_429.models.calls == 3
+    assert sleeps_429 == [3.0, 6.0]
+    assert res.error_alert is not None and res.error_alert.error_source == "llm"
+    assert res.is_muted is False and memory.is_muted("telegram", "u_429") is False
+    assert res.reply_text is not None
+
+    # 3) Non-retryable 400 -> fails immediately with 0 retries
+    sleeps_400: list[float] = []
+    fake_400 = FakeGenaiClient([FakeStatusError(400, "400 INVALID_ARGUMENT")])
+    client_400 = GeminiLLMClient(
+        api_key="dummy",
+        max_retries=2,
+        retry_delay_seconds=3.0,
+        sleep_fn=sleeps_400.append,
+        client=fake_400,
+    )
+    with pytest.raises(FakeStatusError):
+        client_400.generate("sys", [], "Hi")
+    assert fake_400.models.calls == 1
+    assert sleeps_400 == []
+

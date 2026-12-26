@@ -13,6 +13,7 @@ from core.validators import (
     match_service_in_kb,
     normalize_kz_phone,
     sanitize_booking_confirmation,
+    sanitize_premature_lead_acceptance,
     validate_lead_completeness,
     validate_preferred_time,
     validate_prices_in_reply,
@@ -134,3 +135,43 @@ def test_validate_lead_completeness(kb) -> None:
     res2 = validate_lead_completeness(bad_time_draft, kb, FIXED_NOW)
     assert res2.is_complete is False
     assert "preferred_time" in res2.invalid_fields
+
+
+def test_sanitize_premature_lead_acceptance_ru_and_kz() -> None:
+    # Case #13 (RU): premature acceptance sentence stripped, phone prompt preserved
+    ru_text = (
+        "Тимур, здравствуйте! Заявка на полировку фар завтра в 16:00 принята. "
+        "Пожалуйста, укажите корректный номер телефона для связи, чтобы менеджер мог подтвердить время."
+    )
+    cleaned_ru, changed_ru = sanitize_premature_lead_acceptance(
+        ru_text, "Укажите, пожалуйста, номер телефона."
+    )
+    assert changed_ru is True
+    assert "принята" not in cleaned_ru.lower()
+    assert "номер телефона" in cleaned_ru.lower()
+
+    # Case #04 turn 1 (KZ): premature acceptance + manager callback stripped, contact ask preserved
+    kz_text = (
+        "Салонды толық химиялық тазалауға ертең сағат 14:00-ге өтініміңіз қабылданды. "
+        "Менеджеріміз растау үшін сізге жақын арада хабарласады. "
+        "Атыңыз бен байланыс нөміріңізді жазып жіберіңізші."
+    )
+    cleaned_kz, changed_kz = sanitize_premature_lead_acceptance(
+        kz_text, "Атыңыз бен телефон нөміріңізді жазыңызшы."
+    )
+    assert changed_kz is True
+    assert "қабылданды" not in cleaned_kz.lower()
+    assert "хабарласады" not in cleaned_kz.lower()
+    assert "нөміріңізді" in cleaned_kz.lower()
+
+    # Single premature sentence falls back to missing-field prompt
+    cleaned_short, changed_short = sanitize_premature_lead_acceptance(
+        "Ваша заявка принята!", "Подскажите, пожалуйста, номер телефона."
+    )
+    assert changed_short is True
+    assert cleaned_short == "Подскажите, пожалуйста, номер телефона."
+
+    # Normal prompt without premature acceptance stays untouched
+    safe = "Подскажите, пожалуйста, ваше имя и номер телефона."
+    assert sanitize_premature_lead_acceptance(safe, "fallback") == (safe, False)
+
