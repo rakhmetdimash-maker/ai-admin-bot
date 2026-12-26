@@ -13,6 +13,7 @@ from core.validators import (
     match_service_in_kb,
     normalize_kz_phone,
     sanitize_booking_confirmation,
+    sanitize_free_slot_promise,
     sanitize_premature_lead_acceptance,
     validate_lead_completeness,
     validate_preferred_time,
@@ -174,4 +175,30 @@ def test_sanitize_premature_lead_acceptance_ru_and_kz() -> None:
     # Normal prompt without premature acceptance stays untouched
     safe = "Подскажите, пожалуйста, ваше имя и номер телефона."
     assert sanitize_premature_lead_acceptance(safe, "fallback") == (safe, False)
+
+
+def test_sanitize_free_slot_promise_ru_and_kz() -> None:
+    ru_text = (
+        "Привет! Восстановительная полировка кузова для седана Toyota Camry стоит от 65 000 ₸. "
+        "Завтра вечером (28 декабря) есть свободные окошки. "
+        "Подскажите ваше имя и телефон?"
+    )
+    cleaned_ru, changed_ru = sanitize_free_slot_promise(ru_text, "ru")
+    assert changed_ru is True
+    assert "свободные окошки" not in cleaned_ru.lower()
+    assert "65 000" in cleaned_ru
+    assert "менеджер" in cleaned_ru.lower()
+
+    kz_text = "Ертең кешке бос орын бар. Атыңыз бен нөміріңізді жазыңызшы."
+    cleaned_kz, changed_kz = sanitize_free_slot_promise(kz_text, "kz")
+    assert changed_kz is True
+    assert "бос орын бар" not in cleaned_kz.lower()
+    assert "менеджер" in cleaned_kz.lower()
+
+    # Legitimate mention of manager confirming availability must NOT be flagged
+    safe_ru = "Менеджер свяжется с вами и подтвердит свободное время."
+    assert sanitize_free_slot_promise(safe_ru, "ru") == (safe_ru, False)
+    safe_kz = "Менеджер хабарласып, бос уақытты растайды."
+    assert sanitize_free_slot_promise(safe_kz, "kz") == (safe_kz, False)
+
 

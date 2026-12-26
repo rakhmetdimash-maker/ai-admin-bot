@@ -182,9 +182,12 @@ def run_dialogues_live(
     only_demo: bool = False,
     model_override: str | None = None,
     delay_seconds: float = 4.5,
+    dialogue_ids: set[int] | None = None,
 ) -> int:
     dialogues: list[dict[str, Any]] = json.loads(DIALOGUES_PATH.read_text(encoding="utf-8"))
-    if only_demo:
+    if dialogue_ids:
+        dialogues = [d for d in dialogues if d["id"] in dialogue_ids]
+    elif only_demo:
         # 5 representative scenarios: RU surzhyk, KZ FAQ, RU booking, RU bargaining, RU photo
         demo_ids = {1, 2, 3, 8, 10}
         dialogues = [d for d in dialogues if d["id"] in demo_ids]
@@ -269,6 +272,12 @@ def main() -> None:
         help="Прогнать все 15 тестовых диалогов из tests/dialogues.json на живой Gemini.",
     )
     parser.add_argument(
+        "--ids",
+        type=str,
+        default=None,
+        help="Список ID диалогов через запятую (например, 1,4,12) для выборочного живого прогона.",
+    )
+    parser.add_argument(
         "--model",
         type=str,
         default=None,
@@ -282,10 +291,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.run_dialogues:
+    selected_ids: set[int] | None = None
+    if args.ids:
+        selected_ids = {int(tok.strip()) for tok in args.ids.split(",") if tok.strip()}
+
+    if args.run_dialogues or selected_ids:
         raise SystemExit(
             run_dialogues_live(
-                only_demo=False, model_override=args.model, delay_seconds=args.delay
+                only_demo=False,
+                model_override=args.model,
+                delay_seconds=args.delay,
+                dialogue_ids=selected_ids,
             )
         )
     if args.demo:

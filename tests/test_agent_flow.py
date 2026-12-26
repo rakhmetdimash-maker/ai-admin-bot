@@ -415,7 +415,7 @@ def test_dialogue_04_blocks_premature_kz_acceptance_before_lead_saved(tmp_path: 
     )
     assert r2.lead_created is not None
     assert r2.lead_created.phone == "+77075554433"
-    assert "қабылданды" in (r2.reply_text or "").lower()
+    assert "менеджерге жіберілді" in (r2.reply_text or "").lower()
     assert len(repo.list_mock_leads()) == 1
 
 
@@ -549,4 +549,155 @@ def test_gemini_client_retries_503_and_429_twice_then_fallback(tmp_path: Path) -
         client_400.generate("sys", [], "Hi")
     assert fake_400.models.calls == 1
     assert sleeps_400 == []
+
+
+def test_dialogue_01_blocks_free_slot_promise_and_keeps_sedan_price(tmp_path: Path) -> None:
+    """Case #01: LLM promises 'есть свободные окошки' -> code replaces with manager confirmation."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text=(
+                    "Привет! Восстановительная полировка кузова для седана Toyota Camry стоит от 65 000 ₸. "
+                    "Завтра вечером (28 декабря) есть свободные окошки. "
+                    "Как вас зовут и какой номер телефона оставить?"
+                ),
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    service="Полировка кузова (восстановительная)",
+                    preferred_time="завтра вечером",
+                ),
+                is_lead_complete=False,
+                needs_human=False,
+            )
+        ]
+    )
+    agent, _, _ = _make_agent(tmp_path, llm)
+    res = agent.handle_message(
+        IncomingMessage(
+            user_id="1001",
+            text="салам скок стоит полировка на камри 70 завтра вечером",
+        )
+    )
+    reply_l = (res.reply_text or "").lower()
+    assert "свободные окошки" not in reply_l
+    assert "65 000" in reply_l
+    assert "менеджер" in reply_l
+    assert "free_slot_promise_blocked" in res.validation_notes
+
+
+def test_dialogue_04_uses_code_template_after_lead_saved_kz_and_ru(tmp_path: Path) -> None:
+    """Case #04: after saving lead, code overrides arbitrary LLM reply with deterministic RU/KZ template."""
+    llm = QueueFakeLLM(
+        [
+            # Turn 1 (KZ): incomplete
+            AgentResponse(
+                reply_text="Атыңыз бен телефон нөміріңізді жазыңызшы.",
+                detected_lang="kz",
+                intent="booking",
+                lead_data=LeadData(
+                    service="Салонды толық химиялық тазалау",
+                    preferred_time="ертең сағат 14:00",
+                ),
+                is_lead_complete=False,
+            ),
+            # Turn 2 (KZ): lead completes; LLM writes an off-script follow-up question
+            AgentResponse(
+                reply_text="Айдос, рахмет! Көлігіңіздің түрін де айта кетсеңіз, толық ақпаратты менеджерге беремін.",
+                detected_lang="kz",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Айдос",
+                    phone="+7 707 555 44 33",
+                    service="Салонды толық химиялық тазалау",
+                    preferred_time="ертең сағат 14:00",
+                ),
+                is_lead_complete=True,
+            ),
+            # Separate RU lead completion -> deterministic RU template
+            AgentResponse(
+                reply_text="Отлично, вы записаны!",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Азамат",
+                    phone="+77012345678",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=True,
+            ),
+        ]
+    )
+    agent, _, _ = _make_agent(tmp_path, llm)
+
+    agent.handle_message(
+        IncomingMessage(
+            user_id="1004",
+            text="Салонды толық химиялық тазалауға ертең сағат 14:00-ге өтінім қалдырғым келеді",
+        )
+    )
+    r_kz = agent.handle_message(
+        IncomingMessage(user_id="1004", text="Атым Айдос, нөмірім +7 707 555 44 33")
+    )
+    assert r_kz.lead_created is not None
+    assert r_kz.reply_text == (
+        "Рахмет, Айдос! «Салонды толық химиялық тазалау» қызметіне (ертең сағат 14:00) "
+        "өтініміңіз қабылданып, менеджерге жіберілді — ол +77075554433 нөмірі арқылы "
+        "сізбен хабарласып, уақытты растайды."
+    )
+
+    r_ru = agent.handle_message(
+        IncomingMessage(
+            user_id="1003",
+            text="Комплексная мойка завтра в 15:00, Азамат +77012345678",
+        )
+    )
+    assert r_ru.lead_created is not None
+    assert r_ru.reply_text == (
+        "Спасибо, Азамат! Ваша заявка на «Комплексная детейлинг-мойка (3 фазы)» (завтра в 15:00) "
+        "передана менеджеру — он свяжется с вами по номеру +77012345678 и подтвердит время."
+    )
+
+
+def test_dialogue_12_uses_code_escalation_template_without_mogu_peredat(tmp_path: Path) -> None:
+    """Case #12: escalation always uses deterministic RU/KZ template ('уже передан', no 'могу передать')."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Я могу передать ваш запрос менеджеру для уточнения.",
+                detected_lang="ru",
+                intent="escalate",
+                needs_human=True,
+                escalation_reason="Услуга отсутствует в прайсе",
+            ),
+            AgentResponse(
+                reply_text="Менеджерге жібере аламын.",
+                detected_lang="kz",
+                intent="escalate",
+                needs_human=True,
+                escalation_reason="Торг (KZ)",
+            ),
+        ]
+    )
+    agent, _, _ = _make_agent(tmp_path, llm)
+
+    r_ru = agent.handle_message(
+        IncomingMessage(
+            user_id="1012",
+            text="Вы делаете полную шумоизоляцию дверей и перетяжку руля кожей?",
+        )
+    )
+    assert r_ru.escalation_alert is not None
+    assert r_ru.is_muted is True
+    assert "могу передать" not in (r_ru.reply_text or "").lower()
+    assert r_ru.reply_text == "Ваш вопрос уже передан менеджеру — он свяжется с вами в ближайшее время."
+
+    r_kz = agent.handle_message(
+        IncomingMessage(user_id="1009", text="Керамиканы 70 мыңға түсіріп бересіздер ме?")
+    )
+    assert r_kz.escalation_alert is not None
+    assert r_kz.is_muted is True
+    assert r_kz.reply_text == "Сұрағыңыз менеджерге жіберілді — ол жақын арада сізбен хабарласады."
+
 

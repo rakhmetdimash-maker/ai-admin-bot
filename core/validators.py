@@ -641,6 +641,60 @@ def sanitize_premature_lead_acceptance(
     return cleaned, True
 
 
+# --- RU & KZ free-slot availability promise filter ---
+
+_FREE_SLOT_PROMISE_RU_RE = re.compile(
+    r"(?:"
+    r"(?:есть|имеются|имеется|доступн[ыо]|найдутся|будут)\s+(?:свободн\w+\s+)?(?:окошк\w*|окн\w*|слот\w*|мест[ао]?|время)\b"
+    r"|\b(?:свободн\w+\s+)?(?:окошк\w*|слот\w*|мест[ао]?)\s+(?:есть|свободн\w*|доступн\w*)\b"
+    r"|\b(?:завтра|сегодня|послезавтра|на\s+это\s+время)[^.!?]{0,40}\b(?:свободно|есть\s+(?:свободн\w+\s+)?(?:окошк\w*|окн\w*|слот\w*|мест[ао]?|время))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_FREE_SLOT_PROMISE_KZ_RE = re.compile(
+    r"(?:"
+    r"бос\s+(?:орын(?:дар)?|уақыт|слот(?:тар)?|терезе(?:лер)?)\s+бар\b"
+    r"|\b(?:ертең|бүгін|бүрсігүні)[^.!?]{0,40}\bбос\s+(?:орын(?:дар)?|уақыт|слот(?:тар)?)\s+бар\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_SAFE_SLOT_NOTE_RU = "Наличие свободного времени уточнит и подтвердит менеджер."
+_SAFE_SLOT_NOTE_KZ = "Бос уақыттың бар-жоғын менеджер нақтылап, растайды."
+
+
+def has_free_slot_promise(text: str) -> bool:
+    """Return True if `text` affirmatively promises available booking slots in RU or KZ."""
+    if not text:
+        return False
+    return bool(
+        _FREE_SLOT_PROMISE_RU_RE.search(text)
+        or _FREE_SLOT_PROMISE_KZ_RE.search(text)
+    )
+
+
+def sanitize_free_slot_promise(reply_text: str, lang: Language) -> tuple[str, bool]:
+    """Replace any sentence promising free slots with a manager-confirmation note."""
+    if not has_free_slot_promise(reply_text):
+        return reply_text, False
+
+    safe_note = _SAFE_SLOT_NOTE_KZ if lang == "kz" else _SAFE_SLOT_NOTE_RU
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(reply_text.strip()) if s.strip()]
+    rebuilt: list[str] = []
+    note_inserted = False
+
+    for sentence in sentences:
+        if has_free_slot_promise(sentence):
+            if not note_inserted:
+                rebuilt.append(safe_note)
+                note_inserted = True
+        else:
+            rebuilt.append(sentence)
+
+    return " ".join(rebuilt).strip() or safe_note, True
+
+
 # --- Complete Lead Validation in Code ---
 
 

@@ -28,6 +28,7 @@ from core.validators import (
     match_service_in_kb,
     normalize_kz_phone,
     sanitize_booking_confirmation,
+    sanitize_free_slot_promise,
     sanitize_premature_lead_acceptance,
     validate_lead_completeness,
     validate_preferred_time,
@@ -215,6 +216,27 @@ def _duplicate_lead_reply(lang: Language) -> str:
     )
 
 
+def _lead_saved_reply(lead: LeadRecord, kb: KnowledgeBaseData, lang: Language) -> str:
+    if lang == "kz":
+        matched = match_service_in_kb(lead.service, kb)
+        service_title = (matched.service_kz or lead.service) if matched else lead.service
+        return (
+            f"Рахмет, {lead.name}! «{service_title}» қызметіне ({lead.preferred_time}) "
+            f"өтініміңіз қабылданып, менеджерге жіберілді — ол {lead.phone} нөмірі арқылы "
+            f"сізбен хабарласып, уақытты растайды."
+        )
+    return (
+        f"Спасибо, {lead.name}! Ваша заявка на «{lead.service}» ({lead.preferred_time}) "
+        f"передана менеджеру — он свяжется с вами по номеру {lead.phone} и подтвердит время."
+    )
+
+
+def _escalation_reply(lang: Language) -> str:
+    if lang == "kz":
+        return "Сұрағыңыз менеджерге жіберілді — ол жақын арада сізбен хабарласады."
+    return "Ваш вопрос уже передан менеджеру — он свяжется с вами в ближайшее время."
+
+
 class AdminAgent:
     """Core dialog processor isolating business rules from messaging channels."""
 
@@ -341,11 +363,17 @@ class AdminAgent:
         if was_sanitized:
             notes.append("sanitized_booking_confirmation")
 
-        # Handle escalation (human handoff -> mute chat until admin command)
+        # Code guard 3b: RU/KZ filter against promising free booking slots/windows
+        reply_text, had_free_slot = sanitize_free_slot_promise(reply_text, lang)
+        if had_free_slot:
+            notes.append("free_slot_promise_blocked")
+
+        # Handle escalation (human handoff -> deterministic RU/KZ template + mute until admin command)
         if llm_resp.needs_human or llm_resp.intent == "escalate":
             reason = llm_resp.escalation_reason or "Требуется участие менеджера"
             client_name = merged_draft.name or msg.user_name
             phone = normalize_kz_phone(merged_draft.phone) or extract_phone_from_text(user_text)
+            reply_text = _escalation_reply(lang)
 
             self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
             self.memory.add_message(msg.channel, msg.user_id, "user", user_text, now_iso)
@@ -441,6 +469,7 @@ class AdminAgent:
                         error_detail=str(exc),
                         last_message=user_text,
                     )
+                reply_text = _lead_saved_reply(lead, kb, lang)
                 self.memory.clear_draft(msg.channel, msg.user_id)
                 merged_draft = LeadData()
         else:
