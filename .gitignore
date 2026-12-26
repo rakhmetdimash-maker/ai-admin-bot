@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project runtime data & credentials
+*.db
+*.sqlite
+*.sqlite3
+data/mock_leads.json
+service_account.json
+credentials*.json
+
