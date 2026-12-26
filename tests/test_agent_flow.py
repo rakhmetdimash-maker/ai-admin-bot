@@ -1,0 +1,363 @@
+"""Integration tests with a FakeLLMClient (no API key required): 15 dialogues + edge-case rules."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from channels.base import format_escalation_alert
+from core.agent import AdminAgent
+from core.memory import ConversationMemory
+from core.schemas import AgentResponse, IncomingMessage, LeadData
+from services.knowledge_base import KnowledgeBaseError, KnowledgeBaseService
+from services.leads_repo import LeadRecord, LeadsRepoError, LeadsRepository
+
+ALMATY = ZoneInfo("Asia/Almaty")
+FIXED_NOW = datetime(2026, 12, 26, 15, 0, tzinfo=ALMATY)
+DIALOGUES_PATH = Path(__file__).resolve().parent / "dialogues.json"
+DIALOGUES = json.loads(DIALOGUES_PATH.read_text(encoding="utf-8"))
+
+
+class QueueFakeLLM:
+    """Deterministic fake LLM for keyless pytest runs."""
+
+    def __init__(self, responses: list[AgentResponse | Exception]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def generate(
+        self,
+        system_prompt: str,
+        history: list[dict[str, str]],
+        user_message: str,
+    ) -> AgentResponse:
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "history": history,
+                "user_message": user_message,
+            }
+        )
+        nxt = self._responses.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+def _make_agent(
+    tmp_path: Path,
+    llm: QueueFakeLLM,
+    *,
+    kb_service: KnowledgeBaseService | None = None,
+    leads_repo: LeadsRepository | None = None,
+    now_dt: datetime = FIXED_NOW,
+) -> tuple[AdminAgent, ConversationMemory, LeadsRepository]:
+    memory = ConversationMemory(tmp_path / "bot.db")
+    kb = kb_service or KnowledgeBaseService(use_mock=True, mock_kb_path="data/mock_kb.json")
+    repo = leads_repo or LeadsRepository(
+        use_mock=True, mock_leads_path=tmp_path / "mock_leads.json"
+    )
+    agent = AdminAgent(
+        llm_client=llm,
+        kb_service=kb,
+        leads_repo=repo,
+        memory=memory,
+        timezone_name="Asia/Almaty",
+        history_limit=10,
+        dedup_window_minutes=60,
+        now_fn=lambda: now_dt,
+    )
+    return agent, memory, repo
+
+
+@pytest.mark.parametrize("case", DIALOGUES, ids=lambda c: f"D{c['id']:02d}_{c['name']}")
+def test_15_dialogues_with_fake_llm(tmp_path: Path, case: dict[str, Any]) -> None:
+    fake_responses = [AgentResponse.model_validate(t["fake_llm"]) for t in case["turns"]]
+    llm = QueueFakeLLM(fake_responses)
+    agent, memory, repo = _make_agent(tmp_path, llm)
+
+    user = case["user"]
+    last_result = None
+    for turn in case["turns"]:
+        msg = IncomingMessage(
+            channel="telegram",
+            user_id=user["user_id"],
+            text=turn["text"],
+            user_name=user.get("user_name"),
+            username=user.get("username"),
+            profile_url=user.get("profile_url"),
+            has_media=turn.get("has_media", False),
+            media_type=turn.get("media_type"),
+        )
+        last_result = agent.handle_message(msg)
+
+    assert last_result is not None
+    expected = case["expected"]
+
+    assert last_result.detected_lang == expected["detected_lang"]
+    assert last_result.intent in expected["allowed_intents"]
+    assert (last_result.escalation_alert is not None) is expected["needs_human"]
+    assert (last_result.lead_created is not None) is expected["lead_created"]
+
+    reply_l = (last_result.reply_text or "").lower()
+    if "reply_must_contain_any" in expected:
+        assert any(tok.lower() in reply_l for tok in expected["reply_must_contain_any"]), (
+            f"Reply '{last_result.reply_text}' missing any of {expected['reply_must_contain_any']}"
+        )
+    for forbidden in expected.get("reply_must_not_contain", []):
+        assert forbidden.lower() not in reply_l
+
+    if expected["lead_created"]:
+        assert last_result.lead_created is not None
+        if "expected_phone" in expected:
+            assert last_result.lead_created.phone == expected["expected_phone"]
+        assert len(repo.list_mock_leads()) == 1
+        # Draft cleared after lead saved
+        assert memory.get_draft("telegram", user["user_id"]) == LeadData()
+
+    if expected.get("check_mute_after"):
+        assert last_result.is_muted is True
+        assert last_result.escalation_alert is not None
+        alert_html = format_escalation_alert(last_result.escalation_alert)
+        assert user["user_id"] in alert_html
+        if user.get("user_name"):
+            assert user["user_name"] in alert_html
+        if user.get("username"):
+            assert f"@{user['username']}" in alert_html
+        elif user.get("profile_url"):
+            assert user["profile_url"] in alert_html
+        for k, v in expected.get("expected_alert_fields", {}).items():
+            assert getattr(last_result.escalation_alert, k) == v
+
+        # Subsequent message while muted produces silence and does NOT call LLM
+        calls_before = len(llm.calls)
+        muted_res = agent.handle_message(
+            IncomingMessage(user_id=user["user_id"], text="Есть кто-нибудь?")
+        )
+        assert muted_res.is_muted is True
+        assert muted_res.reply_text is None
+        assert len(llm.calls) == calls_before
+
+
+def test_draft_persists_separately_beyond_10_message_history_window(tmp_path: Path) -> None:
+    responses = [
+        AgentResponse(
+            reply_text="Принял услугу и время.",
+            detected_lang="ru",
+            intent="booking",
+            lead_data=LeadData(service="Антидождь на все стёкла", preferred_time="завтра в 16:00"),
+            is_lead_complete=False,
+        )
+    ]
+    # Add 6 smalltalk turns (= 12 messages, pushing turn 1 outside 10-message history)
+    for i in range(6):
+        responses.append(
+            AgentResponse(
+                reply_text=f"Ответ на вопрос {i}",
+                detected_lang="ru",
+                intent="faq",
+                lead_data=LeadData(),
+                is_lead_complete=False,
+            )
+        )
+    responses.append(
+        AgentResponse(
+            reply_text="Спасибо! Передаю заявку менеджеру.",
+            detected_lang="ru",
+            intent="booking",
+            lead_data=LeadData(name="Ербол", phone="+77014445566"),
+            is_lead_complete=True,
+        )
+    )
+
+    llm = QueueFakeLLM(responses)
+    agent, memory, _ = _make_agent(tmp_path, llm)
+
+    agent.handle_message(IncomingMessage(user_id="u_hist", text="Антидождь завтра в 16:00"))
+    for i in range(6):
+        agent.handle_message(IncomingMessage(user_id="u_hist", text=f"Вопрос {i}"))
+
+    recent = memory.get_recent_messages("telegram", "u_hist", limit=10)
+    assert len(recent) == 10
+    assert all("Антидождь" not in m["text"] for m in recent)
+
+    final = agent.handle_message(
+        IncomingMessage(user_id="u_hist", text="Я Ербол, +77014445566")
+    )
+    assert final.lead_created is not None
+    assert final.lead_created.service == "Антидождь на все стёкла"
+    assert final.lead_created.preferred_time == "завтра в 16:00"
+    assert final.lead_created.name == "Ербол"
+
+
+def test_hallucinated_price_is_blocked_and_replaced(tmp_path: Path) -> None:
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Сегодня акция: полировка кузова всего 29 000 ₸!",
+                detected_lang="ru",
+                intent="faq",
+                lead_data=LeadData(service="Полировка кузова (восстановительная)"),
+                is_lead_complete=False,
+            )
+        ]
+    )
+    agent, _, _ = _make_agent(tmp_path, llm)
+    res = agent.handle_message(IncomingMessage(user_id="u_price", text="Сколько полировка?"))
+    assert "29 000" not in (res.reply_text or "")
+    assert "65 000" in (res.reply_text or "")
+    assert any(n.startswith("unverified_prices") for n in res.validation_notes)
+
+
+def test_transient_llm_and_kb_errors_do_not_mute_chat(tmp_path: Path) -> None:
+    llm = QueueFakeLLM(
+        [
+            RuntimeError("503 Service Unavailable"),
+            AgentResponse(
+                reply_text="Всё работает! Мы открыты с 09:00 до 21:00.",
+                detected_lang="ru",
+                intent="faq",
+            ),
+        ]
+    )
+    agent, memory, _ = _make_agent(tmp_path, llm)
+
+    r_err = agent.handle_message(IncomingMessage(user_id="u_err", text="Во сколько открыты?"))
+    assert r_err.error_alert is not None
+    assert r_err.error_alert.error_source == "llm"
+    assert r_err.is_muted is False
+    assert memory.is_muted("telegram", "u_err") is False
+    assert r_err.reply_text is not None
+
+    # Next message succeeds normally without needing /resume
+    r_ok = agent.handle_message(IncomingMessage(user_id="u_err", text="Во сколько открыты?"))
+    assert r_ok.error_alert is None
+    assert "09:00" in (r_ok.reply_text or "")
+
+    # Transient KB failure also must not mute
+    class FailingKB(KnowledgeBaseService):
+        def get_kb(self, force_reload: bool = False):
+            raise KnowledgeBaseError("Sheets 429 quota")
+
+    agent_kb_err, mem2, _ = _make_agent(tmp_path / "kb_err", QueueFakeLLM([]), kb_service=FailingKB())
+    r_kb = agent_kb_err.handle_message(IncomingMessage(user_id="u_kb", text="Сәлем, бағасы қанша?"))
+    assert r_kb.error_alert is not None
+    assert r_kb.error_alert.error_source == "knowledge_base"
+    assert r_kb.is_muted is False
+    assert r_kb.detected_lang == "kz"
+    assert mem2.is_muted("telegram", "u_kb") is False
+
+
+def test_admin_unmute_restores_bot_after_escalation(tmp_path: Path) -> None:
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Передал вопрос менеджеру.",
+                detected_lang="ru",
+                intent="escalate",
+                needs_human=True,
+                escalation_reason="Торг",
+            ),
+            AgentResponse(
+                reply_text="Да, работаем до 21:00.",
+                detected_lang="ru",
+                intent="faq",
+            ),
+        ]
+    )
+    agent, memory, _ = _make_agent(tmp_path, llm)
+
+    r1 = agent.handle_message(IncomingMessage(user_id="u_mute", text="Сделайте скидку"))
+    assert r1.is_muted is True
+
+    r2 = agent.handle_message(IncomingMessage(user_id="u_mute", text="Вы тут?"))
+    assert r2.is_muted is True and r2.reply_text is None
+
+    assert memory.unmute("telegram", "u_mute") is True
+
+    r3 = agent.handle_message(IncomingMessage(user_id="u_mute", text="До скольки работаете?"))
+    assert r3.is_muted is False
+    assert "21:00" in (r3.reply_text or "")
+
+
+def test_lead_deduplication_and_pending_retry(tmp_path: Path) -> None:
+    class FlakyLeadsRepo(LeadsRepository):
+        def __init__(self, mock_leads_path: Path) -> None:
+            super().__init__(use_mock=True, mock_leads_path=mock_leads_path)
+            self.fail_next = True
+
+        def save_lead(self, lead: LeadRecord) -> None:
+            if self.fail_next:
+                self.fail_next = False
+                raise LeadsRepoError("Google Sheets temporarily unavailable")
+            super().save_lead(lead)
+
+    lead_resp = AgentResponse(
+        reply_text="Заявка передана менеджеру на подтверждение.",
+        detected_lang="ru",
+        intent="booking",
+        lead_data=LeadData(
+            name="Кайрат",
+            phone="+77017778899",
+            service="Озонирование и удаление запахов в салоне",
+            preferred_time="завтра в 17:00",
+        ),
+        is_lead_complete=True,
+    )
+    llm = QueueFakeLLM([lead_resp, lead_resp])
+    flaky_repo = FlakyLeadsRepo(tmp_path / "leads.json")
+    agent, memory, _ = _make_agent(tmp_path, llm, leads_repo=flaky_repo)
+
+    # First attempt: Sheets fails -> queued as pending, NOT muted, error alert sent
+    r1 = agent.handle_message(
+        IncomingMessage(user_id="u_dup", text="Озонирование завтра в 17:00, Кайрат +77017778899")
+    )
+    assert r1.lead_created is not None
+    assert r1.lead_pending_retry is True
+    assert r1.error_alert is not None and r1.error_alert.error_source == "leads_repo"
+    assert r1.is_muted is False
+    assert len(memory.get_pending_submissions()) == 1
+    assert len(flaky_repo.list_mock_leads()) == 0
+
+    # Duplicate submission within window is blocked
+    r2 = agent.handle_message(
+        IncomingMessage(user_id="u_dup", text="Озонирование завтра в 17:00, Кайрат +77017778899")
+    )
+    assert r2.lead_duplicate is True
+    assert r2.lead_created is None
+    assert len(memory.get_pending_submissions()) == 1
+
+    # Retry sends the pending lead once Sheets recovers
+    sent, failed = agent.retry_pending_leads()
+    assert (sent, failed) == (1, 0)
+    assert len(memory.get_pending_submissions()) == 0
+    assert len(flaky_repo.list_mock_leads()) == 1
+
+
+def test_kb_cache_ttl_and_force_reload(tmp_path: Path) -> None:
+    kb_copy = tmp_path / "kb.json"
+    kb_copy.write_text(Path("data/mock_kb.json").read_text(encoding="utf-8"), encoding="utf-8")
+
+    now = [1000.0]
+    svc = KnowledgeBaseService(
+        use_mock=True,
+        mock_kb_path=kb_copy,
+        cache_ttl_seconds=300,
+        time_fn=lambda: now[0],
+    )
+    kb1 = svc.get_kb()
+    assert len(kb1.prices) == 9
+
+    # Modify underlying file; within TTL it still serves cached data
+    raw = json.loads(kb_copy.read_text(encoding="utf-8"))
+    raw["prices"].pop()
+    kb_copy.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+
+    assert len(svc.get_kb().prices) == 9
+    # Force reload picks up changes immediately
+    assert len(svc.reload().prices) == 8

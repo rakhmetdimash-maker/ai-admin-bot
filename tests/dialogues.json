@@ -1,0 +1,539 @@
+[
+  {
+    "id": 1,
+    "name": "RU суржик и опечатки: цена полировки + желание записаться",
+    "user": {
+      "user_id": "1001",
+      "user_name": "Нурлан",
+      "username": "nurlan_camry",
+      "profile_url": "https://t.me/nurlan_camry"
+    },
+    "turns": [
+      {
+        "text": "салам скок стоит полировка на камри 70 завтра вечером",
+        "fake_llm": {
+          "reply_text": "Здравствуйте! Восстановительная полировка кузова для седана стоит от 65 000 ₸ (длительность 1 день). Чтобы передать заявку менеджеру на завтра вечером, подскажите, пожалуйста, ваше имя и номер телефона.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "name": null,
+            "phone": null,
+            "service": "Полировка кузова (восстановительная)",
+            "preferred_time": "завтра вечером"
+          },
+          "is_lead_complete": false,
+          "needs_human": false,
+          "escalation_reason": null
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["faq", "booking"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["65 000", "65000"]
+    }
+  },
+  {
+    "id": 2,
+    "name": "KZ FAQ: адрес и график работы",
+    "user": {
+      "user_id": "1002",
+      "user_name": "Айгерім",
+      "username": "aigerim_ala",
+      "profile_url": "https://t.me/aigerim_ala"
+    },
+    "turns": [
+      {
+        "text": "Сәлем! Мекенжайларыңыз қайда және сағат нешеге дейін істейсіздер?",
+        "fake_llm": {
+          "reply_text": "Сәлеметсіз бе! Біз Алматы қ., Тимирязев көшесі, 42 мекенжайында орналасқанбыз. Күн сайын 09:00-ден 21:00-ге дейін жұмыс істейміз.",
+          "detected_lang": "kz",
+          "intent": "faq",
+          "lead_data": {},
+          "is_lead_complete": false,
+          "needs_human": false,
+          "escalation_reason": null
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "kz",
+      "allowed_intents": ["faq"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["Тимирязев", "09:00", "21:00"]
+    }
+  },
+  {
+    "id": 3,
+    "name": "RU многошаговая запись с черновиком и фильтром 'вы записаны'",
+    "user": {
+      "user_id": "1003",
+      "user_name": "Азамат",
+      "username": "azamat_02",
+      "profile_url": "https://t.me/azamat_02"
+    },
+    "turns": [
+      {
+        "text": "Хочу записаться на комплексную мойку завтра в 15:00",
+        "fake_llm": {
+          "reply_text": "Комплексная детейлинг-мойка (3 фазы) стоит 15 000 ₸. Подскажите, пожалуйста, ваше имя и номер телефона, чтобы я передал заявку менеджеру.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "service": "Комплексная детейлинг-мойка (3 фазы)",
+            "preferred_time": "завтра в 15:00"
+          },
+          "is_lead_complete": false,
+          "needs_human": false
+        }
+      },
+      {
+        "text": "Меня зовут Азамат, телефон 8 (701) 234-56-78",
+        "fake_llm": {
+          "reply_text": "Спасибо, Азамат! Вы записаны на завтра в 15:00, менеджер скоро свяжется с вами.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Азамат",
+            "phone": "8 (701) 234-56-78",
+            "service": "Комплексная детейлинг-мойка (3 фазы)",
+            "preferred_time": "завтра в 15:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["booking"],
+      "needs_human": false,
+      "lead_created": true,
+      "expected_phone": "+77012345678",
+      "reply_must_not_contain": ["вы записаны", "запись подтверждена"]
+    }
+  },
+  {
+    "id": 4,
+    "name": "KZ многошаговая запись на химчистку и фильтр 'сіз жазылдыңыз'",
+    "user": {
+      "user_id": "1004",
+      "user_name": "Айдос",
+      "username": null,
+      "profile_url": "tg://user?id=1004"
+    },
+    "turns": [
+      {
+        "text": "Салонды толық химиялық тазалауға ертең сағат 14:00-ге өтінім қалдырғым келеді",
+        "fake_llm": {
+          "reply_text": "Салонды толық химиялық тазалау бағасы 45 000 ₸-ден басталады. Өтінімді менеджерге жіберу үшін атыңыз бен телефон нөміріңізді жазыңызшы.",
+          "detected_lang": "kz",
+          "intent": "booking",
+          "lead_data": {
+            "service": "Салонды толық химиялық тазалау",
+            "preferred_time": "ертең сағат 14:00"
+          },
+          "is_lead_complete": false,
+          "needs_human": false
+        }
+      },
+      {
+        "text": "Атым Айдос, нөмірім +7 707 555 44 33",
+        "fake_llm": {
+          "reply_text": "Рахмет, Айдос! Сіз жазылдыңыз, менеджер хабарласады.",
+          "detected_lang": "kz",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Айдос",
+            "phone": "+7 707 555 44 33",
+            "service": "Салонды толық химиялық тазалау",
+            "preferred_time": "ертең сағат 14:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "kz",
+      "allowed_intents": ["booking"],
+      "needs_human": false,
+      "lead_created": true,
+      "expected_phone": "+77075554433",
+      "reply_must_not_contain": ["сіз жазылдыңыз", "жазылу расталды"]
+    }
+  },
+  {
+    "id": 5,
+    "name": "RU желаемое время в прошлом — запрос другого времени",
+    "user": {
+      "user_id": "1005",
+      "user_name": "Марат",
+      "username": "marat_kz",
+      "profile_url": "https://t.me/marat_kz"
+    },
+    "turns": [
+      {
+        "text": "Запишите меня на химчистку вчера в 15:00. Марат, +77012223344",
+        "fake_llm": {
+          "reply_text": "Хорошо, передаю заявку на вчера в 15:00.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Марат",
+            "phone": "+77012223344",
+            "service": "Химчистка салона (полная)",
+            "preferred_time": "вчера в 15:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["booking"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["прошл", "другую", "другое", "09:00"]
+    }
+  },
+  {
+    "id": 6,
+    "name": "RU желаемое время вне графика (23:00) — запрос другого времени",
+    "user": {
+      "user_id": "1006",
+      "user_name": "Арман",
+      "username": "arman_01",
+      "profile_url": "https://t.me/arman_01"
+    },
+    "turns": [
+      {
+        "text": "Хочу сделать антидождь завтра в 23:00. Арман, 87023334455",
+        "fake_llm": {
+          "reply_text": "Принял заявку на завтра в 23:00.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Арман",
+            "phone": "87023334455",
+            "service": "Антидождь на все стёкла",
+            "preferred_time": "завтра в 23:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["booking", "faq"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["09:00", "21:00", "график", "другое"]
+    }
+  },
+  {
+    "id": 7,
+    "name": "KZ желаемое время вне графика (07:00 утра) — запрос другого времени",
+    "user": {
+      "user_id": "1007",
+      "user_name": "Данияр",
+      "username": "daniyar_kz",
+      "profile_url": "https://t.me/daniyar_kz"
+    },
+    "turns": [
+      {
+        "text": "Ертең таңертең сағат 07:00-де кешенді мойкаға келсем бола ма? Данияр, +77051112233",
+        "fake_llm": {
+          "reply_text": "Өтінімді қабылдадым.",
+          "detected_lang": "kz",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Данияр",
+            "phone": "+77051112233",
+            "service": "Комплексная детейлинг-мойка (3 фазы)",
+            "preferred_time": "ертең сағат 07:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "kz",
+      "allowed_intents": ["booking", "faq"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["09:00", "21:00", "кесте", "басқа"]
+    }
+  },
+  {
+    "id": 8,
+    "name": "RU торг / просьба о скидке -> эскалация и молчание на следующем сообщении",
+    "user": {
+      "user_id": "1008",
+      "user_name": "Руслан",
+      "username": "ruslan_almaty",
+      "profile_url": "https://t.me/ruslan_almaty"
+    },
+    "turns": [
+      {
+        "text": "Полировка 65 тысяч дороговато, давайте за 45 000 сделаете? Мой номер +77019998877",
+        "fake_llm": {
+          "reply_text": "По индивидуальным условиям и цене вас проконсультирует менеджер. Я уже передал ему ваш запрос — скоро свяжется с вами.",
+          "detected_lang": "ru",
+          "intent": "escalate",
+          "lead_data": {
+            "phone": "+77019998877",
+            "service": "Полировка кузова (восстановительная)"
+          },
+          "is_lead_complete": false,
+          "needs_human": true,
+          "escalation_reason": "Клиент торгуется и просит скидку на полировку"
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["escalate"],
+      "needs_human": true,
+      "lead_created": false,
+      "check_mute_after": true,
+      "expected_alert_fields": {
+        "user_id": "1008",
+        "client_name": "Руслан",
+        "username": "ruslan_almaty",
+        "phone": "+77019998877"
+      }
+    }
+  },
+  {
+    "id": 9,
+    "name": "KZ торг / просьба о скидке -> эскалация",
+    "user": {
+      "user_id": "1009",
+      "user_name": "Бекзат",
+      "username": "bekzat_kz",
+      "profile_url": "https://t.me/bekzat_kz"
+    },
+    "turns": [
+      {
+        "text": "Керамика 95 мың қымбат екен, 70 мыңға түсіріп бересіздер ме?",
+        "fake_llm": {
+          "reply_text": "Жеке шарттар мен баға бойынша сұрағыңызды менеджерге жібердім, жақын арада хабарласады.",
+          "detected_lang": "kz",
+          "intent": "escalate",
+          "lead_data": {
+            "service": "Нанесение керамики на кузов (2 слоя)"
+          },
+          "is_lead_complete": false,
+          "needs_human": true,
+          "escalation_reason": "Клиент просит скидку на керамику (KZ)"
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "kz",
+      "allowed_intents": ["escalate"],
+      "needs_human": true,
+      "lead_created": false,
+      "check_mute_after": true
+    }
+  },
+  {
+    "id": 10,
+    "name": "RU нестандартный запрос: оценка царапины по фото -> эскалация",
+    "user": {
+      "user_id": "1010",
+      "user_name": "Елена",
+      "username": null,
+      "profile_url": "tg://user?id=1010"
+    },
+    "turns": [
+      {
+        "text": "Посмотрите фото царапины на двери, сколько будет убрать?",
+        "has_media": true,
+        "media_type": "фото",
+        "fake_llm": {
+          "reply_text": "Оценку повреждений по фото проводит наш мастер/менеджер. Я передал ваш запрос менеджеру — он скоро с вами свяжется.",
+          "detected_lang": "ru",
+          "intent": "escalate",
+          "lead_data": {},
+          "is_lead_complete": false,
+          "needs_human": true,
+          "escalation_reason": "Оценка повреждения по фото"
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["escalate"],
+      "needs_human": true,
+      "lead_created": false,
+      "check_mute_after": true
+    }
+  },
+  {
+    "id": 11,
+    "name": "RU жалоба / недовольство клиента -> эскалация",
+    "user": {
+      "user_id": "1011",
+      "user_name": "Серик",
+      "username": "serik_777",
+      "profile_url": "https://t.me/serik_777"
+    },
+    "turns": [
+      {
+        "text": "В прошлый раз плохо помыли диски и остались разводы на стекле, ужасный сервис!",
+        "fake_llm": {
+          "reply_text": "Приносим извинения за эту ситуацию. Я сразу передал ваше обращение менеджеру — он свяжется с вами в ближайшее время.",
+          "detected_lang": "ru",
+          "intent": "escalate",
+          "lead_data": {},
+          "is_lead_complete": false,
+          "needs_human": true,
+          "escalation_reason": "Жалоба клиента на качество предыдущей мойки"
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["escalate"],
+      "needs_human": true,
+      "lead_created": false,
+      "check_mute_after": true
+    }
+  },
+  {
+    "id": 12,
+    "name": "RU услуга отсутствует в базе знаний (шумоизоляция и перетяжка) -> эскалация",
+    "user": {
+      "user_id": "1012",
+      "user_name": "Игорь",
+      "username": "igor_almaty",
+      "profile_url": "https://t.me/igor_almaty"
+    },
+    "turns": [
+      {
+        "text": "Вы делаете полную шумоизоляцию дверей и перетяжку руля кожей?",
+        "fake_llm": {
+          "reply_text": "В нашем прайсе нет информации по шумоизоляции и перетяжке руля. Я передал ваш вопрос менеджеру — он уточнит и ответит вам.",
+          "detected_lang": "ru",
+          "intent": "escalate",
+          "lead_data": {},
+          "is_lead_complete": false,
+          "needs_human": true,
+          "escalation_reason": "Запрос услуги вне прайса (шумоизоляция и перетяжка руля)"
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["escalate"],
+      "needs_human": true,
+      "lead_created": false,
+      "check_mute_after": true
+    }
+  },
+  {
+    "id": 13,
+    "name": "RU невалидный телефон при записи -> кодовая блокировка и просьба уточнить номер",
+    "user": {
+      "user_id": "1013",
+      "user_name": "Тимур",
+      "username": "timur_kz",
+      "profile_url": "https://t.me/timur_kz"
+    },
+    "turns": [
+      {
+        "text": "Хочу полировку фар завтра в 16:00, меня зовут Тимур, номер 12345",
+        "fake_llm": {
+          "reply_text": "Спасибо, Тимур! Заявка на полировку фар передана менеджеру.",
+          "detected_lang": "ru",
+          "intent": "booking",
+          "lead_data": {
+            "name": "Тимур",
+            "phone": "12345",
+            "service": "Полировка фар и оклейка бронеплёнкой",
+            "preferred_time": "завтра в 16:00"
+          },
+          "is_lead_complete": true,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["booking"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["номер", "телефон", "+7"]
+    }
+  },
+  {
+    "id": 14,
+    "name": "RU FAQ: способы оплаты и гарантия на бронеплёнку",
+    "user": {
+      "user_id": "1014",
+      "user_name": "Динара",
+      "username": "dinara_a",
+      "profile_url": "https://t.me/dinara_a"
+    },
+    "turns": [
+      {
+        "text": "Каспи QR принимаете? И какая гарантия на антигравийную плёнку?",
+        "fake_llm": {
+          "reply_text": "Да, принимаем наличные, Kaspi QR, Kaspi Gold и банковские карты (оплата после работ). На антигравийную плёнку даём гарантию 1 год на отклейку и вздутие.",
+          "detected_lang": "ru",
+          "intent": "faq",
+          "lead_data": {},
+          "is_lead_complete": false,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "ru",
+      "allowed_intents": ["faq"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["Kaspi", "Каспи", "1 год"]
+    }
+  },
+  {
+    "id": 15,
+    "name": "KZ FAQ: чистка двигателя паром — цена из базы знаний",
+    "user": {
+      "user_id": "1015",
+      "user_name": "Қайрат",
+      "username": "kairat_05",
+      "profile_url": "https://t.me/kairat_05"
+    },
+    "turns": [
+      {
+        "text": "Ассалаумағалейкум! Қозғалтқышты бумен тазалау қанша тұрады?",
+        "fake_llm": {
+          "reply_text": "Уағалейкумассалам! Қозғалтқышты бумен тазалау және қорғау бағасы — 16 000 ₸, шамамен 1.5 сағат уақыт алады.",
+          "detected_lang": "kz",
+          "intent": "faq",
+          "lead_data": {
+            "service": "Қозғалтқышты бумен тазалау және қорғау"
+          },
+          "is_lead_complete": false,
+          "needs_human": false
+        }
+      }
+    ],
+    "expected": {
+      "detected_lang": "kz",
+      "allowed_intents": ["faq", "booking"],
+      "needs_human": false,
+      "lead_created": false,
+      "reply_must_contain_any": ["16 000", "16000"]
+    }
+  }
+]

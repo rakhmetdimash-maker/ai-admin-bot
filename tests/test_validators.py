@@ -1,0 +1,136 @@
+"""Unit tests for code-level validators (phone, service, prices, time, RU/KZ confirmation filter)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from core.schemas import LeadData
+from core.validators import (
+    extract_phone_from_text,
+    match_service_in_kb,
+    normalize_kz_phone,
+    sanitize_booking_confirmation,
+    validate_lead_completeness,
+    validate_preferred_time,
+    validate_prices_in_reply,
+)
+from services.knowledge_base import KnowledgeBaseService
+
+ALMATY = ZoneInfo("Asia/Almaty")
+FIXED_NOW = datetime(2026, 12, 26, 15, 0, tzinfo=ALMATY)
+
+
+@pytest.fixture(scope="module")
+def kb():
+    return KnowledgeBaseService(use_mock=True, mock_kb_path="data/mock_kb.json").get_kb()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("+7 701 123 45 67", "+77011234567"),
+        ("8 (707) 555-44-33", "+77075554433"),
+        ("77051112233", "+77051112233"),
+        ("7023334455", "+77023334455"),
+        ("+77273123456", "+77273123456"),
+        ("12345", None),
+        ("+77000000000", None),
+        ("+77777777777", None),
+        ("+1 555 123 4567", None),
+        ("", None),
+    ],
+)
+def test_normalize_kz_phone(raw: str, expected: str | None) -> None:
+    assert normalize_kz_phone(raw) == expected
+
+
+def test_extract_phone_from_text() -> None:
+    assert extract_phone_from_text("Позвоните на 8-701-999-88-77 пожалуйста") == "+77019998877"
+    assert extract_phone_from_text("У меня нет номера") is None
+
+
+def test_match_service_in_kb_ru_and_kz(kb) -> None:
+    assert match_service_in_kb("полировка кузова", kb) is not None
+    assert match_service_in_kb("Салонды толық химиялық тазалау", kb) is not None
+    assert match_service_in_kb("полировка фар", kb).price_kzt == 25000
+    assert match_service_in_kb("шумоизоляция дверей", kb) is None
+
+
+@pytest.mark.parametrize(
+    ("raw_time", "expected_valid", "expected_reason"),
+    [
+        ("завтра в 15:00", True, "ok"),
+        ("завтра вечером", True, "ok"),
+        ("сегодня в 18:00", True, "ok"),
+        ("3 января в 14:00", True, "ok"),
+        ("вчера в 14:00", False, "in_past"),
+        ("кеше сағат 15:00", False, "in_past"),
+        ("25.12.2026 в 12:00", False, "in_past"),
+        ("сегодня в 11:00", False, "in_past"),
+        ("сегодня утром", False, "in_past"),
+        ("завтра в 23:00", False, "outside_hours"),
+        ("завтра в 21:00", False, "outside_hours"),
+        ("ертең сағат 07:00", False, "outside_hours"),
+        ("завтра ночью", False, "outside_hours"),
+    ],
+)
+def test_validate_preferred_time(
+    kb, raw_time: str, expected_valid: bool, expected_reason: str
+) -> None:
+    res = validate_preferred_time(raw_time, FIXED_NOW, kb.work_hours)
+    assert res.is_valid is expected_valid
+    assert res.reason == expected_reason
+
+
+def test_validate_prices_in_reply(kb) -> None:
+    assert validate_prices_in_reply("Полировка от 65 000 ₸, для кроссовера 80 000 ₸.", kb) == (
+        True,
+        [],
+    )
+    assert validate_prices_in_reply("Химчистка от 45 тыс тг.", kb) == (True, [])
+    ok, bad = validate_prices_in_reply("Спеццена на полировку 39 000 ₸!", kb)
+    assert not ok and bad == [39000]
+    ok_kz, bad_kz = validate_prices_in_reply("Бағасы 35 мың теңге", kb)
+    assert not ok_kz and bad_kz == [35000]
+
+
+@pytest.mark.parametrize(
+    ("text", "lang", "forbidden"),
+    [
+        ("Отлично, вы записаны на завтра в 15:00!", "ru", "вы записаны"),
+        ("Запись подтверждена, ждём вас.", "ru", "запись подтверждена"),
+        ("Керемет, сіз жазылдыңыз!", "kz", "сіз жазылдыңыз"),
+        ("Жазылу расталды, рахмет!", "kz", "жазылу расталды"),
+    ],
+)
+def test_sanitize_booking_confirmation(text: str, lang: str, forbidden: str) -> None:
+    cleaned, changed = sanitize_booking_confirmation(text, lang)  # type: ignore[arg-type]
+    assert changed is True
+    assert forbidden not in cleaned.lower()
+    assert "менеджер" in cleaned.lower()
+
+
+def test_validate_lead_completeness(kb) -> None:
+    valid_draft = LeadData(
+        name="Азамат",
+        phone="8 701 123 45 67",
+        service="Полировка кузова",
+        preferred_time="завтра в 16:00",
+    )
+    res = validate_lead_completeness(valid_draft, kb, FIXED_NOW)
+    assert res.is_complete is True
+    assert res.normalized_phone == "+77011234567"
+    assert res.canonical_service == "Полировка кузова (восстановительная)"
+
+    bad_time_draft = LeadData(
+        name="Азамат",
+        phone="8 701 123 45 67",
+        service="Полировка кузова",
+        preferred_time="завтра в 23:30",
+    )
+    res2 = validate_lead_completeness(bad_time_draft, kb, FIXED_NOW)
+    assert res2.is_complete is False
+    assert "preferred_time" in res2.invalid_fields
