@@ -7,6 +7,7 @@ import argparse
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,7 @@ def run_dialogues_live(
     *,
     only_demo: bool = False,
     model_override: str | None = None,
+    delay_seconds: float = 4.5,
 ) -> int:
     dialogues: list[dict[str, Any]] = json.loads(DIALOGUES_PATH.read_text(encoding="utf-8"))
     if only_demo:
@@ -190,8 +192,12 @@ def run_dialogues_live(
     passed = 0
     failed = 0
     model_used = model_override or load_settings().gemini_model
-    print(f"=== Живой прогон ({len(dialogues)} диалогов, модель: {model_used}) ===\n")
+    print(
+        f"=== Живой прогон ({len(dialogues)} диалогов, модель: {model_used}, пауза: {delay_seconds}с) ===\n",
+        flush=True,
+    )
 
+    request_idx = 0
     for case in dialogues:
         with tempfile.TemporaryDirectory() as tmp_dir:
             agent, _, _, model_used = _build_live_agent(
@@ -200,9 +206,12 @@ def run_dialogues_live(
                 model_override=model_override,
             )
             user = case["user"]
-            print(f"[{case['id']:02d}] {case['name']}")
+            print(f"[{case['id']:02d}] {case['name']}", flush=True)
             last_res = None
             for turn in case["turns"]:
+                if request_idx > 0 and delay_seconds > 0:
+                    time.sleep(delay_seconds)
+                request_idx += 1
                 msg = IncomingMessage(
                     channel="telegram",
                     user_id=user["user_id"],
@@ -214,15 +223,16 @@ def run_dialogues_live(
                     media_type=turn.get("media_type"),
                 )
                 prefix = f"[{turn['media_type']}] " if turn.get("has_media") else ""
-                print(f"  Клиент: {prefix}{turn['text']}")
+                print(f"  Клиент: {prefix}{turn['text']}", flush=True)
                 last_res = agent.handle_message(msg)
                 print(
                     f"  Бот   ({last_res.detected_lang} | {last_res.intent} | "
                     f"lead={bool(last_res.lead_created)} | esc={bool(last_res.escalation_alert)}): "
-                    f"{last_res.reply_text}"
+                    f"{last_res.reply_text}",
+                    flush=True,
                 )
                 if last_res.validation_notes:
-                    print(f"  Guards: {', '.join(last_res.validation_notes)}")
+                    print(f"  Guards: {', '.join(last_res.validation_notes)}", flush=True)
 
             muted_followup = None
             if case["expected"].get("check_mute_after"):
@@ -230,18 +240,19 @@ def run_dialogues_live(
                     IncomingMessage(user_id=user["user_id"], text="Ну что, ответите?")
                 )
                 print(
-                    f"  Проверка молчания -> is_muted={muted_followup.is_muted}, reply={muted_followup.reply_text}"
+                    f"  Проверка молчания -> is_muted={muted_followup.is_muted}, reply={muted_followup.reply_text}",
+                    flush=True,
                 )
 
             errors = _evaluate_dialogue(case, last_res, muted_followup)
             if not errors:
                 passed += 1
-                print("  Итог: PASS\n")
+                print("  Итог: PASS\n", flush=True)
             else:
                 failed += 1
-                print(f"  Итог: FAIL ({'; '.join(errors)})\n")
+                print(f"  Итог: FAIL ({'; '.join(errors)})\n", flush=True)
 
-    print(f"=== Итого: {passed}/{len(dialogues)} PASS, {failed} FAIL ===")
+    print(f"=== Итого: {passed}/{len(dialogues)} PASS, {failed} FAIL ===", flush=True)
     return 0 if failed == 0 else 1
 
 
@@ -263,12 +274,26 @@ def main() -> None:
         default=None,
         help="Переопределить модель Gemini (по умолчанию из GEMINI_MODEL в .env).",
     )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=4.5,
+        help="Пауза в секундах между запросами к Gemini (по умолчанию 4.5с для Free Tier 15 RPM).",
+    )
     args = parser.parse_args()
 
     if args.run_dialogues:
-        raise SystemExit(run_dialogues_live(only_demo=False, model_override=args.model))
+        raise SystemExit(
+            run_dialogues_live(
+                only_demo=False, model_override=args.model, delay_seconds=args.delay
+            )
+        )
     if args.demo:
-        raise SystemExit(run_dialogues_live(only_demo=True, model_override=args.model))
+        raise SystemExit(
+            run_dialogues_live(
+                only_demo=True, model_override=args.model, delay_seconds=args.delay
+            )
+        )
     run_interactive(model_override=args.model)
 
 
