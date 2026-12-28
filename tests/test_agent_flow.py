@@ -701,3 +701,121 @@ def test_dialogue_12_uses_code_escalation_template_without_mogu_peredat(tmp_path
     assert r_kz.reply_text == "Сұрағыңыз менеджерге жіберілді — ол жақын арада сізбен хабарласады."
 
 
+def test_faq_after_booking_escalation_and_resume_does_not_create_phantom_lead(
+    tmp_path: Path,
+) -> None:
+    """Regression: booking -> bargaining escalation -> /resume -> FAQ ('Каспи принимаете?') must NOT create a lead."""
+    llm = QueueFakeLLM(
+        [
+            # Turn 1: completed wash booking
+            AgentResponse(
+                reply_text="Принято.",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Димаш",
+                    phone="+77011234567",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=True,
+            ),
+            # Turn 2: bargaining on polishing -> escalate (must NOT pollute lead_drafts)
+            AgentResponse(
+                reply_text="Передал менеджеру.",
+                detected_lang="ru",
+                intent="escalate",
+                lead_data=LeadData(service="Полировка кузова (восстановительная)"),
+                needs_human=True,
+                escalation_reason="Торг",
+            ),
+            # Turn 3 (after /resume): FAQ question where LLM mistakenly echoes old fields in lead_data
+            AgentResponse(
+                reply_text="Да, принимаем Kaspi QR, Kaspi Gold, карты и наличные.",
+                detected_lang="ru",
+                intent="faq",
+                lead_data=LeadData(
+                    name="Димаш",
+                    phone="+77011234567",
+                    service="Полировка кузова (восстановительная)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=True,
+            ),
+        ]
+    )
+    agent, memory, repo = _make_agent(tmp_path, llm)
+
+    r1 = agent.handle_message(
+        IncomingMessage(
+            user_id="1343972779",
+            text="Хочу на комплексную мойку завтра в 15:00, меня зовут Димаш, +7 701 123 45 67",
+        )
+    )
+    assert r1.lead_created is not None
+    assert len(repo.list_mock_leads()) == 1
+
+    r2 = agent.handle_message(
+        IncomingMessage(
+            user_id="1343972779",
+            text="Полировка 65 тысяч дорого, давайте за 45к?",
+        )
+    )
+    assert r2.is_muted is True and r2.escalation_alert is not None
+    assert memory.get_draft("telegram", "1343972779") == LeadData()
+
+    assert memory.unmute("telegram", "1343972779") is True
+
+    r3 = agent.handle_message(
+        IncomingMessage(user_id="1343972779", text="Каспи принимаете?")
+    )
+    assert r3.lead_created is None
+    assert r3.intent == "faq"
+    assert "kaspi" in (r3.reply_text or "").lower()
+    assert len(repo.list_mock_leads()) == 1
+    assert memory.get_draft("telegram", "1343972779") == LeadData()
+
+
+def test_faq_mid_booking_preserves_existing_draft_without_creating_lead(tmp_path: Path) -> None:
+    """Asking an FAQ question mid-booking keeps the active draft intact and does not submit a lead."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Подскажите имя и телефон.",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    service="Антидождь на все стёкла",
+                    preferred_time="завтра в 16:00",
+                ),
+                is_lead_complete=False,
+            ),
+            AgentResponse(
+                reply_text="Да, есть зона ожидания с Wi-Fi и кофе.",
+                detected_lang="ru",
+                intent="faq",
+                lead_data=LeadData(
+                    name="Али",
+                    phone="+77011234567",
+                    service="Антидождь на все стёкла",
+                    preferred_time="завтра в 16:00",
+                ),
+                is_lead_complete=False,
+            ),
+        ]
+    )
+    agent, memory, repo = _make_agent(tmp_path, llm)
+
+    agent.handle_message(IncomingMessage(user_id="u_mid", text="Антидождь завтра в 16:00"))
+    r_faq = agent.handle_message(IncomingMessage(user_id="u_mid", text="Можно подождать у вас?"))
+    assert r_faq.lead_created is None
+    assert "wi-fi" in (r_faq.reply_text or "").lower()
+    assert len(repo.list_mock_leads()) == 0
+    # Original draft preserved untouched (neither overwritten nor wiped)
+    assert memory.get_draft("telegram", "u_mid") == LeadData(
+        service="Антидождь на все стёкла",
+        preferred_time="завтра в 16:00",
+    )
+
+
+

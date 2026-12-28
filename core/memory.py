@@ -229,6 +229,10 @@ class ConversationMemory:
                 """,
                 (channel, user_id),
             )
+            conn.execute(
+                "DELETE FROM lead_drafts WHERE channel = ? AND user_id = ?",
+                (channel, user_id),
+            )
             return cursor.rowcount > 0
 
     def list_muted(self, channel: str | None = None) -> list[dict[str, Any]]:

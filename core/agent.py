@@ -338,25 +338,35 @@ class AdminAgent:
         lang: Language = llm_resp.detected_lang
         reply_text = llm_resp.reply_text.strip()
         notes: list[str] = []
+        is_escalation = llm_resp.needs_human or llm_resp.intent == "escalate"
+        is_booking = llm_resp.intent == "booking" and not is_escalation
 
-        # Merge newly extracted fields into separate draft
-        merged_draft = self._merge_draft(draft, llm_resp.lead_data, user_text, kb)
+        # Merge newly extracted fields into draft ONLY during an active booking intent
+        merged_draft = (
+            self._merge_draft(draft, llm_resp.lead_data, user_text, kb)
+            if is_booking
+            else draft
+        )
 
         # Code guard 1: preferred time must not be in the past or outside KB working hours
-        time_check = validate_preferred_time(merged_draft.preferred_time, now, kb.work_hours)
-        if not time_check.is_valid:
+        time_check = (
+            validate_preferred_time(merged_draft.preferred_time, now, kb.work_hours)
+            if is_booking
+            else validate_preferred_time(None, now, kb.work_hours)
+        )
+        if is_booking and not time_check.is_valid:
             notes.append(f"invalid_preferred_time:{time_check.reason}")
             merged_draft.preferred_time = None
-            if not llm_resp.needs_human:
-                reply_text = (
-                    time_check.message_kz if lang == "kz" else time_check.message_ru
-                )
+            reply_text = (
+                time_check.message_kz if lang == "kz" else time_check.message_ru
+            )
 
         # Code guard 2: verify every KZT price mentioned in reply exists in KB
         prices_ok, bad_prices = validate_prices_in_reply(reply_text, kb)
         if not prices_ok:
             notes.append(f"unverified_prices:{bad_prices}")
-            reply_text = _safe_price_correction(merged_draft.service, kb, lang)
+            service_hint = llm_resp.lead_data.service or merged_draft.service
+            reply_text = _safe_price_correction(service_hint, kb, lang)
 
         # Code guard 3: RU/KZ filter against "вы записаны" / "сіз жазылдыңыз"
         reply_text, was_sanitized = sanitize_booking_confirmation(reply_text, lang)
@@ -369,13 +379,20 @@ class AdminAgent:
             notes.append("free_slot_promise_blocked")
 
         # Handle escalation (human handoff -> deterministic RU/KZ template + mute until admin command)
-        if llm_resp.needs_human or llm_resp.intent == "escalate":
+        if is_escalation:
             reason = llm_resp.escalation_reason or "Требуется участие менеджера"
-            client_name = merged_draft.name or msg.user_name
-            phone = normalize_kz_phone(merged_draft.phone) or extract_phone_from_text(user_text)
+            client_name = (
+                (llm_resp.lead_data.name or "").strip()
+                or draft.name
+                or msg.user_name
+            )
+            phone = (
+                normalize_kz_phone(llm_resp.lead_data.phone)
+                or normalize_kz_phone(draft.phone)
+                or extract_phone_from_text(user_text)
+            )
             reply_text = _escalation_reply(lang)
 
-            self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
             self.memory.add_message(msg.channel, msg.user_id, "user", user_text, now_iso)
             self.memory.add_message(msg.channel, msg.user_id, "assistant", reply_text, now_iso)
             self.memory.set_muted(
@@ -404,100 +421,113 @@ class AdminAgent:
                 detected_lang=lang,
                 intent="escalate",
                 escalation_alert=alert,
-                draft=merged_draft,
+                draft=draft,
                 validation_notes=notes,
             )
 
-        # Code guard 4: verify lead completeness strictly in code
-        lead_check = validate_lead_completeness(merged_draft, kb, now)
         lead_created: LeadRecord | None = None
         lead_pending_retry = False
         lead_duplicate = False
         error_alert: SystemErrorAlert | None = None
 
-        if lead_check.is_complete:
-            assert lead_check.normalized_phone is not None
-            assert lead_check.canonical_service is not None
-            assert merged_draft.name is not None
-            assert merged_draft.preferred_time is not None
+        if is_booking:
+            # Code guard 4: verify lead completeness strictly in code
+            lead_check = validate_lead_completeness(merged_draft, kb, now)
+            if lead_check.is_complete:
+                assert lead_check.normalized_phone is not None
+                assert lead_check.canonical_service is not None
+                assert merged_draft.name is not None
+                assert merged_draft.preferred_time is not None
 
-            lead = LeadRecord(
-                created_at=now.strftime("%Y-%m-%d %H:%M:%S"),
-                channel=msg.channel,
-                user_id=msg.user_id,
-                name=merged_draft.name.strip(),
-                phone=lead_check.normalized_phone,
-                service=lead_check.canonical_service,
-                preferred_time=merged_draft.preferred_time.strip(),
-                status="Новая",
-            )
-            sub_id, is_dup = self.memory.register_lead_submission(
-                channel=msg.channel,
-                user_id=msg.user_id,
-                phone=lead.phone,
-                service=lead.service,
-                preferred_time=lead.preferred_time,
-                payload_json=lead.model_dump_json(),
-                now=now,
-                window_minutes=self.dedup_window_minutes,
-            )
-            if is_dup:
-                lead_duplicate = True
-                notes.append("duplicate_lead_blocked")
-                reply_text = _duplicate_lead_reply(lang)
-                self.memory.clear_draft(msg.channel, msg.user_id)
-                merged_draft = LeadData()
-            else:
-                assert sub_id is not None
-                try:
-                    self.leads_repo.save_lead(lead)
-                    self.memory.mark_submission_sent(sub_id, now_iso)
-                    lead_created = lead
-                except LeadsRepoError as exc:
-                    logger.exception("Lead persistence failed; queued as pending")
-                    self.memory.mark_submission_failed(sub_id, str(exc))
-                    lead_created = lead
-                    lead_pending_retry = True
-                    notes.append("lead_queued_pending")
-                    error_alert = SystemErrorAlert(
-                        channel=msg.channel,
-                        user_id=msg.user_id,
-                        client_name=lead.name,
-                        username=msg.username,
-                        profile_url=msg.profile_url,
-                        error_source="leads_repo",
-                        error_detail=str(exc),
-                        last_message=user_text,
-                    )
-                reply_text = _lead_saved_reply(lead, kb, lang)
-                self.memory.clear_draft(msg.channel, msg.user_id)
-                merged_draft = LeadData()
-        else:
-            if "phone" in lead_check.invalid_fields:
-                merged_draft.phone = None
-            # If LLM prematurely thought the lead was complete, gently ask for missing/invalid data
-            if llm_resp.is_lead_complete and time_check.is_valid:
-                notes.append(
-                    f"llm_complete_overridden:missing={lead_check.missing_fields},invalid={lead_check.invalid_fields}"
+                lead = LeadRecord(
+                    created_at=now.strftime("%Y-%m-%d %H:%M:%S"),
+                    channel=msg.channel,
+                    user_id=msg.user_id,
+                    name=merged_draft.name.strip(),
+                    phone=lead_check.normalized_phone,
+                    service=lead_check.canonical_service,
+                    preferred_time=merged_draft.preferred_time.strip(),
+                    status="Новая",
                 )
-                reply_text = _missing_field_prompt(
+                sub_id, is_dup = self.memory.register_lead_submission(
+                    channel=msg.channel,
+                    user_id=msg.user_id,
+                    phone=lead.phone,
+                    service=lead.service,
+                    preferred_time=lead.preferred_time,
+                    payload_json=lead.model_dump_json(),
+                    now=now,
+                    window_minutes=self.dedup_window_minutes,
+                )
+                if is_dup:
+                    lead_duplicate = True
+                    notes.append("duplicate_lead_blocked")
+                    reply_text = _duplicate_lead_reply(lang)
+                    self.memory.clear_draft(msg.channel, msg.user_id)
+                    merged_draft = LeadData()
+                else:
+                    assert sub_id is not None
+                    try:
+                        self.leads_repo.save_lead(lead)
+                        self.memory.mark_submission_sent(sub_id, now_iso)
+                        lead_created = lead
+                    except LeadsRepoError as exc:
+                        logger.exception("Lead persistence failed; queued as pending")
+                        self.memory.mark_submission_failed(sub_id, str(exc))
+                        lead_created = lead
+                        lead_pending_retry = True
+                        notes.append("lead_queued_pending")
+                        error_alert = SystemErrorAlert(
+                            channel=msg.channel,
+                            user_id=msg.user_id,
+                            client_name=lead.name,
+                            username=msg.username,
+                            profile_url=msg.profile_url,
+                            error_source="leads_repo",
+                            error_detail=str(exc),
+                            last_message=user_text,
+                        )
+                    reply_text = _lead_saved_reply(lead, kb, lang)
+                    self.memory.clear_draft(msg.channel, msg.user_id)
+                    merged_draft = LeadData()
+            else:
+                if "phone" in lead_check.invalid_fields:
+                    merged_draft.phone = None
+                # If LLM prematurely thought the lead was complete, gently ask for missing/invalid data
+                if llm_resp.is_lead_complete and time_check.is_valid:
+                    notes.append(
+                        f"llm_complete_overridden:missing={lead_check.missing_fields},invalid={lead_check.invalid_fields}"
+                    )
+                    reply_text = _missing_field_prompt(
+                        lead_check.missing_fields, lead_check.invalid_fields, lang
+                    )
+                elif "phone" in lead_check.invalid_fields and time_check.is_valid:
+                    notes.append("invalid_phone_detected")
+                    reply_text = _missing_field_prompt([], ["phone"], lang)
+
+                # Code guard 5: never say "заявка принята" / "өтініміңіз қабылданды" before lead is saved
+                fallback_missing = _missing_field_prompt(
                     lead_check.missing_fields, lead_check.invalid_fields, lang
                 )
-            elif "phone" in lead_check.invalid_fields and time_check.is_valid:
-                notes.append("invalid_phone_detected")
-                reply_text = _missing_field_prompt([], ["phone"], lang)
+                reply_text, was_premature = sanitize_premature_lead_acceptance(
+                    reply_text, fallback_missing
+                )
+                if was_premature:
+                    notes.append("premature_lead_acceptance_blocked")
 
-            # Code guard 5: never say "заявка принята" / "өтініміңіз қабылданды" before lead is saved
-            fallback_missing = _missing_field_prompt(
-                lead_check.missing_fields, lead_check.invalid_fields, lang
+                self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
+        else:
+            # Non-booking (faq/smalltalk): never create a lead or overwrite draft; still block premature acceptance
+            fallback_faq = (
+                "Сұрағыңызға жауап беруге дайынмын. Нақты не қызықтыратынын жазыңызшы."
+                if lang == "kz"
+                else "Готов подсказать по услугам и ценам. Напишите, пожалуйста, ваш вопрос."
             )
             reply_text, was_premature = sanitize_premature_lead_acceptance(
-                reply_text, fallback_missing
+                reply_text, fallback_faq
             )
             if was_premature:
                 notes.append("premature_lead_acceptance_blocked")
-
-            self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
 
         # Persist conversation turn
         self.memory.add_message(msg.channel, msg.user_id, "user", user_text, now_iso)
