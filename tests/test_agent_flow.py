@@ -191,7 +191,7 @@ def test_draft_persists_separately_beyond_10_message_history_window(tmp_path: Pa
     )
     assert final.lead_created is not None
     assert final.lead_created.service == "Антидождь на все стёкла"
-    assert final.lead_created.preferred_time == "завтра в 16:00"
+    assert final.lead_created.preferred_time == "27.12.2026, 16:00"
     assert final.lead_created.name == "Ербол"
 
 
@@ -641,8 +641,9 @@ def test_dialogue_04_uses_code_template_after_lead_saved_kz_and_ru(tmp_path: Pat
         IncomingMessage(user_id="1004", text="Атым Айдос, нөмірім +7 707 555 44 33")
     )
     assert r_kz.lead_created is not None
+    assert r_kz.lead_created.preferred_time == "27.12.2026, 14:00"
     assert r_kz.reply_text == (
-        "Рахмет, Айдос! «Салонды толық химиялық тазалау» қызметіне (ертең сағат 14:00) "
+        "Рахмет, Айдос! «Салонды толық химиялық тазалау» қызметіне (27.12.2026, 14:00) "
         "өтініміңіз қабылданып, менеджерге жіберілді — ол +77075554433 нөмірі арқылы "
         "сізбен хабарласып, уақытты растайды."
     )
@@ -654,14 +655,15 @@ def test_dialogue_04_uses_code_template_after_lead_saved_kz_and_ru(tmp_path: Pat
         )
     )
     assert r_ru.lead_created is not None
+    assert r_ru.lead_created.preferred_time == "27.12.2026, 15:00"
     assert r_ru.reply_text == (
-        "Спасибо, Азамат! Ваша заявка на «Комплексная детейлинг-мойка (3 фазы)» (завтра в 15:00) "
+        "Спасибо, Азамат! Ваша заявка на «Комплексная детейлинг-мойка (3 фазы)» (27.12.2026, 15:00) "
         "передана менеджеру — он свяжется с вами по номеру +77012345678 и подтвердит время."
     )
 
 
 def test_dialogue_12_uses_code_escalation_template_without_mogu_peredat(tmp_path: Path) -> None:
-    """Case #12: escalation always uses deterministic RU/KZ template ('уже передан', no 'могу передать')."""
+    """Case #12: escalation always uses deterministic RU/KZ template ('Передал ваш вопрос менеджеру, он с вами свяжется.')."""
     llm = QueueFakeLLM(
         [
             AgentResponse(
@@ -691,14 +693,14 @@ def test_dialogue_12_uses_code_escalation_template_without_mogu_peredat(tmp_path
     assert r_ru.escalation_alert is not None
     assert r_ru.is_muted is True
     assert "могу передать" not in (r_ru.reply_text or "").lower()
-    assert r_ru.reply_text == "Ваш вопрос уже передан менеджеру — он свяжется с вами в ближайшее время."
+    assert r_ru.reply_text == "Передал ваш вопрос менеджеру, он с вами свяжется."
 
     r_kz = agent.handle_message(
         IncomingMessage(user_id="1009", text="Керамиканы 70 мыңға түсіріп бересіздер ме?")
     )
     assert r_kz.escalation_alert is not None
     assert r_kz.is_muted is True
-    assert r_kz.reply_text == "Сұрағыңыз менеджерге жіберілді — ол жақын арада сізбен хабарласады."
+    assert r_kz.reply_text == "Сұрағыңызды менеджерге жібердім, ол сізбен хабарласады."
 
 
 def test_faq_after_booking_escalation_and_resume_does_not_create_phantom_lead(
@@ -816,6 +818,79 @@ def test_faq_mid_booking_preserves_existing_draft_without_creating_lead(tmp_path
         service="Антидождь на все стёкла",
         preferred_time="завтра в 16:00",
     )
+
+
+@pytest.mark.parametrize(
+    ("lang", "llm_reply", "forbidden_sub"),
+    [
+        ("ru", "Записал вас на мойку завтра в 15:00! Подскажите ваше имя и номер телефона.", "записал"),
+        ("ru", "Записала вас на завтра! Напишите телефон, пожалуйста.", "записала"),
+        ("ru", "Записываю вас на полировку, укажите номер телефона.", "записываю"),
+        ("kz", "Сізді ертеңге жаздым! Атыңыз бен телефон нөміріңізді жазыңызшы.", "жаздым"),
+        ("kz", "Жазып қойдым, телефон нөміріңізді жіберіңізші.", "жазып қойдым"),
+        ("kz", "Сізді жазып жатырмын! Атыңыз бен нөміріңізді жазыңызшы.", "жазып жатырмын"),
+    ],
+)
+def test_agent_blocks_premature_booking_verbs_before_lead_saved(
+    tmp_path: Path, lang: str, llm_reply: str, forbidden_sub: str
+) -> None:
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text=llm_reply,
+                detected_lang=lang,  # type: ignore[arg-type]
+                intent="booking",
+                lead_data=LeadData(
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=False,
+            )
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm)
+    res = agent.handle_message(IncomingMessage(user_id="u_verb", text="Хочу мойку завтра в 15:00"))
+    assert res.lead_created is None
+    assert len(repo.list_mock_leads()) == 0
+    reply_l = (res.reply_text or "").lower()
+    assert forbidden_sub not in reply_l
+    assert "передана менеджеру" not in reply_l
+    assert "менеджерге растау үшін жіберілді" not in reply_l
+    assert "premature_lead_acceptance_blocked" in res.validation_notes
+
+
+def test_lead_saves_exact_almaty_date_across_utc_midnight(tmp_path: Path) -> None:
+    """2026-12-28 20:00 UTC is already 2026-12-29 01:00 in Asia/Almaty -> 'завтра в 15:00' must save as '30.12.2026, 15:00'."""
+    utc_late = datetime(2026, 12, 28, 20, 0, tzinfo=ZoneInfo("UTC"))
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Димаш",
+                    phone="+7 701 123 45 67",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=True,
+            )
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm, now_dt=utc_late)
+    res = agent.handle_message(
+        IncomingMessage(
+            user_id="u_tz",
+            text="Хочу мойку завтра в 15:00, Димаш +77011234567",
+        )
+    )
+    assert res.lead_created is not None
+    assert res.lead_created.preferred_time == "30.12.2026, 15:00"
+    assert "30.12.2026, 15:00" in (res.reply_text or "")
+    saved = repo.list_mock_leads()
+    assert len(saved) == 1 and saved[0]["preferred_time"] == "30.12.2026, 15:00"
+
 
 
 

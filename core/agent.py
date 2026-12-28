@@ -233,8 +233,8 @@ def _lead_saved_reply(lead: LeadRecord, kb: KnowledgeBaseData, lang: Language) -
 
 def _escalation_reply(lang: Language) -> str:
     if lang == "kz":
-        return "Сұрағыңыз менеджерге жіберілді — ол жақын арада сізбен хабарласады."
-    return "Ваш вопрос уже передан менеджеру — он свяжется с вами в ближайшее время."
+        return "Сұрағыңызды менеджерге жібердім, ол сізбен хабарласады."
+    return "Передал ваш вопрос менеджеру, он с вами свяжется."
 
 
 class AdminAgent:
@@ -436,8 +436,8 @@ class AdminAgent:
             if lead_check.is_complete:
                 assert lead_check.normalized_phone is not None
                 assert lead_check.canonical_service is not None
+                assert lead_check.normalized_preferred_time is not None
                 assert merged_draft.name is not None
-                assert merged_draft.preferred_time is not None
 
                 lead = LeadRecord(
                     created_at=now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -446,7 +446,7 @@ class AdminAgent:
                     name=merged_draft.name.strip(),
                     phone=lead_check.normalized_phone,
                     service=lead_check.canonical_service,
-                    preferred_time=merged_draft.preferred_time.strip(),
+                    preferred_time=lead_check.normalized_preferred_time,
                     status="Новая",
                 )
                 sub_id, is_dup = self.memory.register_lead_submission(

@@ -225,6 +225,40 @@ class TimeValidationResult:
     message_kz: str = ""
 
 
+_WEEKDAYS_MAP: dict[str, int] = {
+    # Russian stems
+    "понедельник": 0,
+    "вторник": 1,
+    "сред": 2,
+    "четверг": 3,
+    "пятниц": 4,
+    "суббот": 5,
+    "воскресен": 6,
+    # Kazakh stems
+    "дүйсенб": 0,
+    "дуйсенб": 0,
+    "сейсенб": 1,
+    "сәрсенб": 2,
+    "сарсенб": 2,
+    "бейсенб": 3,
+    "жұма": 4,
+    "жума": 4,
+    "сенб": 5,
+    "жексенб": 6,
+}
+
+_DAY_PERIODS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("после обеда",), "после обеда"),
+    (("түстен кейін", "тустен кейін", "тустен кейин"), "түстен кейін"),
+    (("утром", "с утра"), "утром"),
+    (("таңертең", "танертен", "таңғы"), "таңертең"),
+    (("днём", "днем"), "днём"),
+    (("күндіз", "кундиз"), "күндіз"),
+    (("вечером",), "вечером"),
+    (("кешке", "кешкі"), "кешке"),
+)
+
+
 def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
     """Return `(parsed_date, explicit_past_word)`."""
     if _PAST_WORDS_RE.search(text):
@@ -275,7 +309,53 @@ def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
                 except ValueError:
                     break
 
+    for stem, target_wd in _WEEKDAYS_MAP.items():
+        if re.search(rf"\b{stem}", lowered):
+            delta = (target_wd - today.weekday()) % 7
+            if delta == 0:
+                delta = 7
+            return today + timedelta(days=delta), False
+
     return None, False
+
+
+def _extract_day_period(text: str) -> str | None:
+    lowered = text.lower()
+    for variants, canonical in _DAY_PERIODS:
+        if any(v in lowered for v in variants):
+            return canonical
+    return None
+
+
+def normalize_preferred_time(raw_time: str, now: datetime) -> str:
+    """Resolve relative RU/KZ dates/times using `now` (Asia/Almaty) into `DD.MM.YYYY, HH:MM`."""
+    cleaned = raw_time.strip()
+    if not cleaned:
+        return cleaned
+
+    parsed_date, is_past_word = _parse_date_component(cleaned, now.date())
+    parsed_clock = _parse_time_component(cleaned)
+    period = _extract_day_period(cleaned)
+
+    if is_past_word:
+        return cleaned
+
+    if parsed_date is None and parsed_clock is not None:
+        candidate_dt = now.replace(
+            hour=parsed_clock[0], minute=parsed_clock[1], second=0, microsecond=0
+        )
+        if candidate_dt > now:
+            parsed_date = now.date()
+
+    if parsed_date is not None:
+        date_str = parsed_date.strftime("%d.%m.%Y")
+        if parsed_clock is not None:
+            return f"{date_str}, {parsed_clock[0]:02d}:{parsed_clock[1]:02d}"
+        if period is not None:
+            return f"{date_str}, {period}"
+        return date_str
+
+    return cleaned
 
 
 def _parse_time_component(text: str) -> tuple[int, int] | None:
@@ -498,8 +578,10 @@ def validate_prices_in_reply(
 
 _FORBIDDEN_BOOKING_RU_RE = re.compile(
     r"(?:"
-    r"вы\s+(?:успешно\s+)?записан[ыа]?"
-    r"|мы\s+вас\s+записал[и]?"
+    r"вы\s+(?:успешно\s+)?(?:записан[ыа]?|записались)"
+    r"|(?:я|мы)\s+вас\s+(?:успешно\s+|уже\s+)?(?:записал[аи]?|записываю|записываем|запишу|запишем)"
+    r"|\b(?:записал[аи]?|записываю|записываем|запишу)\s+вас\b"
+    r"|\b(?:я\s+)?(?:уже\s+)?(?:записал[аи]?|записываю)\b"
     r"|запись\s+(?:успешно\s+)?(?:подтвержден[ао]|оформлен[ао]|завершен[ао])"
     r"|бронь\s+(?:успешно\s+)?(?:подтвержден[ао]|оформлен[ао])"
     r"|время\s+(?:успешно\s+)?забронирован[оа]"
@@ -514,6 +596,8 @@ _FORBIDDEN_BOOKING_KZ_RE = re.compile(
     r"сіз\s+(?:сәтті\s+)?жазылдыңыз"
     r"|сиз\s+(?:сатти\s+)?жазылдыныз"
     r"|біз\s+сізді\s+жаздық"
+    r"|(?:мен\s+)?(?:сізді\s+)?(?:жаздым|жазып\s+қойдым|жазып\s+жатырмын|тіркедім|тіркеп\s+қойдым|тіркеп\s+жатырмын)"
+    r"|сізді\s+жазамын"
     r"|жазылу(?:ыңыз)?\s+(?:сәтті\s+)?расталды"
     r"|жазылып\s+қойдыңыз"
     r"|бронь\s+(?:сәтті\s+)?(?:расталды|жасалды)"
@@ -563,13 +647,17 @@ def sanitize_booking_confirmation(reply_text: str, lang: Language) -> tuple[str,
     return cleaned, True
 
 
-# --- RU & KZ premature "lead accepted" filter (when lead is NOT saved yet) ---
+# --- RU & KZ premature "lead accepted / booked" filter (when lead is NOT saved yet) ---
 
 _PREMATURE_ACCEPTANCE_RU_RE = re.compile(
     r"(?:"
-    r"(?:ваша\s+)?заявк[ау](?:\s+[^.!?]{0,80})?\s+(?:успешно\s+)?(?:принят[ао]|оформлен[ао]|создан[ао]|зарегистрирован[ао]|передан[ао]\s+менеджеру)"
+    r"(?:ваша\s+)?заявк[ау](?:\s+[^.!?]{0,80})?\s+(?:успешно\s+)?(?:принят[ао]|оформлен[ао]|создан[ао]|зарегистрирован[ао]|передан[ао])"
     r"|принял[аи]?\s+(?:вашу\s+)?заявку"
     r"|передал[аи]?\s+(?:вашу\s+)?заявку\s+менеджеру"
+    r"|(?:я|мы)\s+вас\s+(?:успешно\s+|уже\s+)?(?:записал[аи]?|записываю|записываем|запишу|запишем)"
+    r"|\b(?:записал[аи]?|записываю|записываем|запишу)\s+вас\b"
+    r"|\b(?:я\s+)?(?:уже\s+)?(?:записал[аи]?|записываю)\b"
+    r"|вы\s+(?:успешно\s+)?(?:записан[ыа]?|записались)"
     r"|менеджер\s+(?:скоро|в\s+ближайшее\s+время)?\s*(?:свяжется|перезвонит)\s+с\s+вами"
     r")",
     re.IGNORECASE,
@@ -577,8 +665,11 @@ _PREMATURE_ACCEPTANCE_RU_RE = re.compile(
 
 _PREMATURE_ACCEPTANCE_KZ_RE = re.compile(
     r"(?:"
-    r"өтінім(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:сәтті\s+)?(?:қабылданды|тіркелді|рәсімделді|менеджерге\s+жіберілді)"
-    r"|өтініш(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:қабылданды|тіркелді)"
+    r"өтінім(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:сәтті\s+)?(?:қабылданды|тіркелді|рәсімделді|жіберілді)"
+    r"|өтініш(?:іңіз)?(?:\s+[^.!?]{0,80})?\s+(?:қабылданды|тіркелді|жіберілді)"
+    r"|(?:мен\s+)?(?:сізді\s+)?(?:жаздым|жазып\s+қойдым|жазып\s+жатырмын|тіркедім|тіркеп\s+қойдым|тіркеп\s+жатырмын)"
+    r"|сізді\s+жазамын"
+    r"|сіз\s+(?:сәтті\s+)?жазылдыңыз|сиз\s+(?:сатти\s+)?жазылдыныз|жазылып\s+қойдыңыз"
     r"|менеджер(?:іміз)?\s+(?:растау\s+үшін\s+)?(?:сізге|сізбен)\s+(?:жақын\s+арада\s+)?(?:хабарласады|байланысады)"
     r")",
     re.IGNORECASE,
@@ -588,7 +679,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def has_premature_lead_acceptance(text: str) -> bool:
-    """Return True if `text` claims a lead was already accepted/submitted in RU or KZ."""
+    """Return True if `text` claims a lead was already accepted/submitted/booked in RU or KZ."""
     if not text:
         return False
     return bool(
@@ -601,7 +692,7 @@ def sanitize_premature_lead_acceptance(
     reply_text: str,
     fallback_prompt: str,
 ) -> tuple[str, bool]:
-    """Strip premature 'lead accepted' sentences when a lead has NOT been persisted yet."""
+    """Strip premature 'lead accepted / booked' sentences when a lead has NOT been persisted yet."""
     if not has_premature_lead_acceptance(reply_text):
         return reply_text, False
 
@@ -705,6 +796,7 @@ class LeadValidationResult:
     invalid_fields: list[str] = field(default_factory=list)
     normalized_phone: str | None = None
     canonical_service: str | None = None
+    normalized_preferred_time: str | None = None
     time_validation: TimeValidationResult = field(
         default_factory=lambda: TimeValidationResult(is_valid=True)
     )
@@ -737,10 +829,13 @@ def validate_lead_completeness(
         invalid.append("service")
 
     time_check = validate_preferred_time(draft.preferred_time, now, kb.work_hours)
+    norm_time: str | None = None
     if not draft.preferred_time or not draft.preferred_time.strip():
         missing.append("preferred_time")
     elif not time_check.is_valid:
         invalid.append("preferred_time")
+    else:
+        norm_time = normalize_preferred_time(draft.preferred_time, now)
 
     is_complete = not missing and not invalid
     return LeadValidationResult(
@@ -749,5 +844,6 @@ def validate_lead_completeness(
         invalid_fields=invalid,
         normalized_phone=norm_phone,
         canonical_service=canonical_service,
+        normalized_preferred_time=norm_time,
         time_validation=time_check,
     )

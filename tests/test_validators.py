@@ -12,6 +12,7 @@ from core.validators import (
     extract_phone_from_text,
     match_service_in_kb,
     normalize_kz_phone,
+    normalize_preferred_time,
     sanitize_booking_confirmation,
     sanitize_free_slot_promise,
     sanitize_premature_lead_acceptance,
@@ -200,5 +201,42 @@ def test_sanitize_free_slot_promise_ru_and_kz() -> None:
     assert sanitize_free_slot_promise(safe_ru, "ru") == (safe_ru, False)
     safe_kz = "Менеджер хабарласып, бос уақытты растайды."
     assert sanitize_free_slot_promise(safe_kz, "kz") == (safe_kz, False)
+
+
+@pytest.mark.parametrize(
+    ("raw_time", "now_dt", "expected"),
+    [
+        ("завтра в 15:00", datetime(2026, 12, 29, 10, 0, tzinfo=ALMATY), "30.12.2026, 15:00"),
+        ("ертең сағат 14:00", datetime(2026, 12, 29, 10, 0, tzinfo=ALMATY), "30.12.2026, 14:00"),
+        ("послезавтра в 16:30", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "30.12.2026, 16:30"),
+        ("сегодня в 18:00", datetime(2026, 12, 29, 12, 0, tzinfo=ALMATY), "29.12.2026, 18:00"),
+        ("завтра вечером", datetime(2026, 12, 29, 12, 0, tzinfo=ALMATY), "30.12.2026, вечером"),
+        ("30 декабря в 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "30.12.2026, 15:00"),
+        ("2026-12-30 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "30.12.2026, 15:00"),
+        ("в среду в 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "30.12.2026, 15:00"),
+    ],
+)
+def test_normalize_preferred_time_almaty(raw_time: str, now_dt: datetime, expected: str) -> None:
+    assert normalize_preferred_time(raw_time, now_dt) == expected
+
+
+@pytest.mark.parametrize(
+    ("phrase", "forbidden_token"),
+    [
+        ("Записал вас на завтра в 15:00! Подскажите номер телефона.", "записал"),
+        ("Я записала вас на мойку. Укажите ваш телефон.", "записала"),
+        ("Записываю вас на полировку! Напишите имя и номер.", "записываю"),
+        ("Сізді ертеңге жаздым! Телефон нөміріңізді жазыңызшы.", "жаздым"),
+        ("Өтініміңізді жазып қойдым. Атыңызды жазыңызшы.", "жазып қойдым"),
+        ("Сізді жазып жатырмын! Нөміріңізді жіберіңізші.", "жазып жатырмын"),
+        ("Сізді тіркедім. Атыңыз кім?", "тіркедім"),
+        ("Сізді тіркеп қойдым! Телефоныңызды жазыңызшы.", "тіркеп қойдым"),
+    ],
+)
+def test_sanitize_premature_booking_verbs_ru_and_kz(phrase: str, forbidden_token: str) -> None:
+    cleaned, changed = sanitize_premature_lead_acceptance(phrase, "Укажите контакты.")
+    assert changed is True
+    assert forbidden_token not in cleaned.lower()
+
 
 
