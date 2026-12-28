@@ -242,6 +242,29 @@ def detect_cancel_or_reschedule(text: str) -> str | None:
     return None
 
 
+_POST_LEAD_MODIFICATION_RE = re.compile(
+    r"(?:"
+    r"^\s*(?:нет|неа|ой|стоп|подождите|жоқ|жоқ-жоқ|тоқтаңыз)\b"
+    r"|\bне\s+[а-яёa-z0-9\-]+[^.!?]{0,40}\bа\s+"
+    r"|\bтолько\s+[а-яёa-z]"
+    r"|\bвместо\s+"
+    r"|\bдавайте\s+лучше\b|\bлучше\s+(?:в|на|сделайте|давайте|оставьте)\b"
+    r"|\b(?:поменяйте|измените|исправьте|уберите|добавьте)\b"
+    r"|\bтек\s+[а-яёәғқңөұүһі]"
+    r"|\bорнына\b"
+    r"|\b(?:өзгертіңіз|ауыстырыңыз|алып\s+тастаңыз)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_post_lead_modification(text: str) -> bool:
+    """Return True if message looks like a correction/change to an already submitted lead."""
+    if not text or not text.strip():
+        return False
+    return bool(_POST_LEAD_MODIFICATION_RE.search(text.strip()))
+
+
 # --- Preferred time validation (past date/time & outside KB work hours) ---
 
 _MONTHS_MAP: dict[str, int] = {
@@ -490,6 +513,10 @@ _DAY_PERIODS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+_IN_N_DAYS_RU_RE = re.compile(r"\bчерез\s+(\d{1,2})\s*(?:дн(?:я|ей)|день)\b", re.IGNORECASE)
+_IN_N_DAYS_KZ_RE = re.compile(r"\b(\d{1,2})\s*күннен\s+кейін\b", re.IGNORECASE)
+
+
 def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
     """Return `(parsed_date, explicit_past_word)`."""
     if _PAST_WORDS_RE.search(text):
@@ -502,6 +529,17 @@ def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
         return today + timedelta(days=1), False
     if any(w in lowered for w in ("сегодня", "бүгін", "бугин")):
         return today, False
+
+    m_in_ru = _IN_N_DAYS_RU_RE.search(text)
+    if m_in_ru:
+        return today + timedelta(days=int(m_in_ru.group(1))), False
+
+    m_in_kz = _IN_N_DAYS_KZ_RE.search(text)
+    if m_in_kz:
+        return today + timedelta(days=int(m_in_kz.group(1))), False
+
+    if "через неделю" in lowered or "бір аптадан кейін" in lowered:
+        return today + timedelta(days=7), False
 
     m_iso = _ISO_DATE_RE.search(text)
     if m_iso:
@@ -548,6 +586,14 @@ def _parse_date_component(text: str, today: date) -> tuple[date | None, bool]:
             return today + timedelta(days=delta), False
 
     return None, False
+
+
+def has_explicit_date(text: str | None, now: datetime) -> bool:
+    """Return True if `text` explicitly names a calendar date, weekday, or relative day."""
+    if not text or not text.strip():
+        return False
+    parsed_date, _ = _parse_date_component(text, now.date())
+    return parsed_date is not None
 
 
 def _extract_day_period(text: str) -> str | None:

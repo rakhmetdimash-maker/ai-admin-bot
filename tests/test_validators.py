@@ -11,8 +11,10 @@ from core.schemas import LeadData
 from core.validators import (
     check_impossible_date,
     detect_cancel_or_reschedule,
+    detect_post_lead_modification,
     extract_phone_from_text,
     extract_time_of_day_key,
+    has_explicit_date,
     match_service_in_kb,
     match_services_in_kb,
     normalize_kz_phone,
@@ -296,6 +298,33 @@ def test_extract_time_of_day_key() -> None:
     assert extract_time_of_day_key("29.12.2026, 10:00") == "10:00"
     assert extract_time_of_day_key("30.12.2026, 10:00") == "10:00"
     assert extract_time_of_day_key("30.12.2026, вечером") == "вечером"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Нет, в пятницу", True),
+        ("только химчистку", True),
+        ("Не мойку, а полировку", True),
+        ("Давайте лучше в субботу", True),
+        ("Жоқ, жұма күні", True),
+        ("Тек химиялық тазалау", True),
+        ("Сколько стоит мойка?", False),
+        ("Хочу мойку через 3 дня в 10:00", False),
+    ],
+)
+def test_detect_post_lead_modification(text: str, expected: bool) -> None:
+    assert detect_post_lead_modification(text) is expected
+
+
+def test_normalize_in_n_days_and_has_explicit_date() -> None:
+    now_dt = datetime(2026, 12, 29, 10, 0, tzinfo=ALMATY)
+    assert normalize_preferred_time("через 3 дня в 10:00", now_dt) == "01.01.2027, 10:00"
+    assert normalize_preferred_time("3 күннен кейін сағат 15:00", now_dt) == "01.01.2027, 15:00"
+    assert has_explicit_date("через 3 дня в 10:00", now_dt) is True
+    assert has_explicit_date("в пятницу в 10:00", now_dt) is True
+    assert has_explicit_date("запиши меня на автомойку на 10 утра дима +77234253765", now_dt) is False
+
 
 
 

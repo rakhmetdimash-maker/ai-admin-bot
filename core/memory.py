@@ -275,6 +275,37 @@ class ConversationMemory:
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def get_latest_submission(
+        self,
+        channel: str,
+        user_id: str,
+        *,
+        now: datetime,
+        window_minutes: int = 24 * 60,
+    ) -> dict[str, Any] | None:
+        """Return the latest submitted lead payload for `(channel, user_id)` within `window_minutes`."""
+        import json
+
+        cutoff = (now - timedelta(minutes=window_minutes)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT payload_json, created_at
+                FROM lead_submissions
+                WHERE channel = ? AND user_id = ? AND created_at >= ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (channel, user_id, cutoff),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["payload_json"])
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
     def register_lead_submission(
         self,
         *,
@@ -286,23 +317,17 @@ class ConversationMemory:
         payload_json: str,
         now: datetime,
         window_minutes: int = 60,
-        time_of_day_key: str = "",
     ) -> tuple[int | None, bool]:
-        """Insert a new lead submission unless an identical one exists within the dedup window.
-
-        Also blocks repeats with the same `(phone, service, time_of_day_key)` within the window
-        so a repeated request like "на 10 утра" cannot shift to another day and create a duplicate.
+        """Insert a new lead submission unless the same `(phone, service, preferred_time)` exists within the window.
 
         Returns `(submission_id, is_duplicate)`.
         """
         import json
 
-        from core.validators import extract_time_of_day_key
-
         cutoff = (now - timedelta(minutes=window_minutes)).isoformat()
         norm_phone = phone.strip()
         norm_service = service.strip().lower()
-        tod_key = time_of_day_key or extract_time_of_day_key(preferred_time)
+        norm_time = " ".join(preferred_time.strip().lower().split())
 
         exact_sig = hashlib.sha256(
             "|".join(
@@ -311,7 +336,7 @@ class ConversationMemory:
                     user_id.strip(),
                     norm_phone,
                     norm_service,
-                    " ".join(preferred_time.strip().lower().split()),
+                    norm_time,
                 ]
             ).encode("utf-8")
         ).hexdigest()
@@ -329,28 +354,27 @@ class ConversationMemory:
             if existing is not None:
                 return None, True
 
-            if tod_key:
-                recent_rows = conn.execute(
-                    """
-                    SELECT payload_json FROM lead_submissions
-                    WHERE created_at >= ?
-                    """,
-                    (cutoff,),
-                ).fetchall()
-                for row in recent_rows:
-                    try:
-                        prev = json.loads(row["payload_json"])
-                    except Exception:
-                        continue
-                    prev_phone = str(prev.get("phone", "")).strip()
-                    prev_service = str(prev.get("service", "")).strip().lower()
-                    prev_tod = extract_time_of_day_key(str(prev.get("preferred_time", "")))
-                    if (
-                        prev_phone == norm_phone
-                        and prev_service == norm_service
-                        and prev_tod == tod_key
-                    ):
-                        return None, True
+            recent_rows = conn.execute(
+                """
+                SELECT payload_json FROM lead_submissions
+                WHERE created_at >= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            for row in recent_rows:
+                try:
+                    prev = json.loads(row["payload_json"])
+                except Exception:
+                    continue
+                prev_phone = str(prev.get("phone", "")).strip()
+                prev_service = str(prev.get("service", "")).strip().lower()
+                prev_time = " ".join(str(prev.get("preferred_time", "")).strip().lower().split())
+                if (
+                    prev_phone == norm_phone
+                    and prev_service == norm_service
+                    and prev_time == norm_time
+                ):
+                    return None, True
 
             dedup_key = f"{exact_sig}:{int(now.timestamp())}"
             cursor = conn.execute(

@@ -1150,6 +1150,135 @@ def test_impossible_date_31_february_rejected_in_code_with_correct_year(tmp_path
     assert "28" in (res.reply_text or "")
 
 
+@pytest.mark.parametrize(
+    "followup_text",
+    [
+        "Нет, в пятницу",
+        "только химчистку",
+    ],
+)
+def test_modification_after_submitted_lead_escalates_with_old_and_new_without_second_lead(
+    tmp_path: Path, followup_text: str
+) -> None:
+    """'Нет, в пятницу' / 'только химчистку' after a submitted lead -> escalate with old lead + new wish, no 2nd lead."""
+    now_dt = datetime(2026, 12, 29, 10, 0, tzinfo=ALMATY)
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77011234567",
+                    service="Комплексная детейлинг-мойка (3 фазы), Химчистка салона (полная)",
+                    preferred_time="завтра в 15:00",
+                ),
+                is_lead_complete=True,
+            ),
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm, now_dt=now_dt)
+
+    r1 = agent.handle_message(
+        IncomingMessage(
+            user_id="u_mod",
+            text="Хочу мойку и химчистку завтра в 15:00, Дима +77011234567",
+            user_name="Дима",
+            username="dima_mod",
+        )
+    )
+    assert r1.lead_created is not None
+    assert len(repo.list_mock_leads()) == 1
+
+    # Now draft is empty; client sends a correction after lead submission
+    r2 = agent.handle_message(
+        IncomingMessage(
+            user_id="u_mod",
+            text=followup_text,
+            user_name="Дима",
+            username="dima_mod",
+        )
+    )
+    assert r2.lead_created is None
+    assert r2.intent == "escalate"
+    assert r2.is_muted is True
+    assert r2.escalation_alert is not None
+    assert "code_escalation:post_lead_modification" in r2.validation_notes
+    # Admin sees both old lead and new wish; no second lead created
+    alert_html = format_escalation_alert(r2.escalation_alert)
+    assert "Комплексная детейлинг-мойка (3 фазы), Химчистка салона (полная)" in alert_html
+    assert "30.12.2026, 15:00" in alert_html
+    assert "+77011234567" in alert_html
+    assert followup_text in alert_html
+    assert len(repo.list_mock_leads()) == 1
+    assert len(llm.calls) == 1  # LLM was not called for the modification turn
+
+
+@pytest.mark.parametrize(
+    ("second_text", "llm_second_time", "expected_second_date"),
+    [
+        (
+            "запиши меня на автомойку через 3 дня в 10 утра дима +77234253765",
+            "через 3 дня в 10:00",
+            "01.01.2027, 10:00",
+        ),
+        (
+            "запиши меня на автомойку в пятницу в 10 утра дима +77234253765",
+            "в пятницу в 10:00",
+            "01.01.2027, 10:00",
+        ),
+    ],
+)
+def test_explicit_different_date_same_phone_service_time_is_not_duplicate(
+    tmp_path: Path, second_text: str, llm_second_time: str, expected_second_date: str
+) -> None:
+    """Explicitly different date ('через 3 дня', 'в пятницу') with same phone/service/clock is NOT a duplicate."""
+    now_dt = datetime(2026, 12, 29, 1, 1, 0, tzinfo=ALMATY)
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77234253765",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="29.12.2026, 10:00",
+                ),
+                is_lead_complete=True,
+            ),
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77234253765",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time=llm_second_time,
+                ),
+                is_lead_complete=True,
+            ),
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm, now_dt=now_dt)
+
+    r1 = agent.handle_message(
+        IncomingMessage(user_id="u_diffdate", text="запиши меня на автомойку на 10 утра дима +77234253765")
+    )
+    assert r1.lead_created is not None
+    assert r1.lead_created.preferred_time == "29.12.2026, 10:00"
+
+    r2 = agent.handle_message(IncomingMessage(user_id="u_diffdate", text=second_text))
+    assert r2.lead_duplicate is False
+    assert r2.lead_created is not None
+    assert r2.lead_created.preferred_time == expected_second_date
+    assert len(repo.list_mock_leads()) == 2
+
+
+
 
 
 

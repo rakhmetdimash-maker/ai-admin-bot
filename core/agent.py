@@ -26,10 +26,12 @@ from core.schemas import (
 from core.validators import (
     check_impossible_date,
     detect_cancel_or_reschedule,
+    detect_post_lead_modification,
     extract_phone_from_text,
     extract_time_of_day_key,
     format_services_canonical,
     guess_language,
+    has_explicit_date,
     match_service_in_kb,
     match_services_in_kb,
     normalize_kz_phone,
@@ -372,6 +374,63 @@ class AdminAgent:
                 validation_notes=["code_escalation:cancel_or_reschedule"],
             )
 
+        # Code guard 0b: modification after a submitted lead (e.g. "Нет, в пятницу", "только химчистку")
+        # -> escalate with old lead + new wish, never create a second lead
+        has_active_draft = any(
+            (draft.name, draft.phone, draft.service, draft.preferred_time)
+        )
+        if not has_active_draft and detect_post_lead_modification(user_text):
+            prev_lead = self.memory.get_latest_submission(
+                msg.channel, msg.user_id, now=now, window_minutes=24 * 60
+            )
+            if prev_lead is not None:
+                reply_text = _escalation_reply(guessed_lang)
+                client_name = str(prev_lead.get("name") or msg.user_name or "").strip() or None
+                phone = (
+                    normalize_kz_phone(str(prev_lead.get("phone") or ""))
+                    or extract_phone_from_text(user_text)
+                )
+                old_summary = (
+                    f"{prev_lead.get('service', '—')} | "
+                    f"{prev_lead.get('preferred_time', '—')} | "
+                    f"{prev_lead.get('name', '—')} ({prev_lead.get('phone', '—')})"
+                )
+                mod_reason = (
+                    f"Изменение отправленной заявки\n"
+                    f"Старая заявка: {old_summary}\n"
+                    f"Новое пожелание: {user_text}"
+                )
+                self.memory.add_message(msg.channel, msg.user_id, "user", user_text, now_iso)
+                self.memory.add_message(msg.channel, msg.user_id, "assistant", reply_text, now_iso)
+                self.memory.set_muted(
+                    msg.channel,
+                    msg.user_id,
+                    reason=mod_reason,
+                    muted_at=now_iso,
+                    client_name=client_name,
+                    username=msg.username,
+                    phone=phone,
+                )
+                alert = EscalationAlert(
+                    channel=msg.channel,
+                    user_id=msg.user_id,
+                    client_name=client_name,
+                    username=msg.username,
+                    profile_url=msg.profile_url,
+                    phone=phone,
+                    reason=mod_reason,
+                    last_message=user_text,
+                )
+                return AgentResult(
+                    reply_text=reply_text,
+                    is_muted=True,
+                    detected_lang=guessed_lang,
+                    intent="escalate",
+                    escalation_alert=alert,
+                    draft=draft,
+                    validation_notes=["code_escalation:post_lead_modification"],
+                )
+
         # Load KB (transient error -> fallback + admin alert, DO NOT mute)
         try:
             kb = self.kb_service.get_kb()
@@ -564,6 +623,32 @@ class AdminAgent:
                 assert lead_check.normalized_preferred_time is not None
                 assert merged_draft.name is not None
 
+                final_preferred_time = lead_check.normalized_preferred_time
+                # If client did NOT specify a date in this message (nor in an active draft),
+                # prevent LLM from shifting a repeated dateless phrase (e.g. "на 10 утра") to another day.
+                if not has_explicit_date(user_text, now) and not has_explicit_date(draft.preferred_time, now):
+                    user_resolved = normalize_preferred_time(user_text, now)
+                    if has_explicit_date(user_resolved, now):
+                        final_preferred_time = user_resolved
+                    prev_lead = self.memory.get_latest_submission(
+                        msg.channel,
+                        msg.user_id,
+                        now=now,
+                        window_minutes=self.dedup_window_minutes,
+                    )
+                    if prev_lead is not None:
+                        prev_phone = str(prev_lead.get("phone", "")).strip()
+                        prev_service = str(prev_lead.get("service", "")).strip().lower()
+                        prev_time = str(prev_lead.get("preferred_time", "")).strip()
+                        if (
+                            prev_phone == lead_check.normalized_phone
+                            and prev_service == lead_check.canonical_service.lower()
+                            and extract_time_of_day_key(prev_time)
+                            == extract_time_of_day_key(final_preferred_time)
+                            and prev_time
+                        ):
+                            final_preferred_time = prev_time
+
                 lead = LeadRecord(
                     created_at=now.strftime("%Y-%m-%d %H:%M:%S"),
                     channel=msg.channel,
@@ -571,7 +656,7 @@ class AdminAgent:
                     name=merged_draft.name.strip(),
                     phone=lead_check.normalized_phone,
                     service=lead_check.canonical_service,
-                    preferred_time=lead_check.normalized_preferred_time,
+                    preferred_time=final_preferred_time,
                     status="Новая",
                 )
                 sub_id, is_dup = self.memory.register_lead_submission(
@@ -583,7 +668,6 @@ class AdminAgent:
                     payload_json=lead.model_dump_json(),
                     now=now,
                     window_minutes=self.dedup_window_minutes,
-                    time_of_day_key=extract_time_of_day_key(lead.preferred_time),
                 )
                 if is_dup:
                     lead_duplicate = True
