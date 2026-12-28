@@ -286,19 +286,31 @@ class ConversationMemory:
         payload_json: str,
         now: datetime,
         window_minutes: int = 60,
+        time_of_day_key: str = "",
     ) -> tuple[int | None, bool]:
         """Insert a new lead submission unless an identical one exists within the dedup window.
 
+        Also blocks repeats with the same `(phone, service, time_of_day_key)` within the window
+        so a repeated request like "на 10 утра" cannot shift to another day and create a duplicate.
+
         Returns `(submission_id, is_duplicate)`.
         """
+        import json
+
+        from core.validators import extract_time_of_day_key
+
         cutoff = (now - timedelta(minutes=window_minutes)).isoformat()
+        norm_phone = phone.strip()
+        norm_service = service.strip().lower()
+        tod_key = time_of_day_key or extract_time_of_day_key(preferred_time)
+
         exact_sig = hashlib.sha256(
             "|".join(
                 [
                     channel.strip().lower(),
                     user_id.strip(),
-                    phone.strip(),
-                    service.strip().lower(),
+                    norm_phone,
+                    norm_service,
                     " ".join(preferred_time.strip().lower().split()),
                 ]
             ).encode("utf-8")
@@ -316,6 +328,29 @@ class ConversationMemory:
             ).fetchone()
             if existing is not None:
                 return None, True
+
+            if tod_key:
+                recent_rows = conn.execute(
+                    """
+                    SELECT payload_json FROM lead_submissions
+                    WHERE created_at >= ?
+                    """,
+                    (cutoff,),
+                ).fetchall()
+                for row in recent_rows:
+                    try:
+                        prev = json.loads(row["payload_json"])
+                    except Exception:
+                        continue
+                    prev_phone = str(prev.get("phone", "")).strip()
+                    prev_service = str(prev.get("service", "")).strip().lower()
+                    prev_tod = extract_time_of_day_key(str(prev.get("preferred_time", "")))
+                    if (
+                        prev_phone == norm_phone
+                        and prev_service == norm_service
+                        and prev_tod == tod_key
+                    ):
+                        return None, True
 
             dedup_key = f"{exact_sig}:{int(now.timestamp())}"
             cursor = conn.execute(

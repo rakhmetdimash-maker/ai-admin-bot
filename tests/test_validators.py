@@ -9,8 +9,12 @@ import pytest
 
 from core.schemas import LeadData
 from core.validators import (
+    check_impossible_date,
+    detect_cancel_or_reschedule,
     extract_phone_from_text,
+    extract_time_of_day_key,
     match_service_in_kb,
+    match_services_in_kb,
     normalize_kz_phone,
     normalize_preferred_time,
     sanitize_booking_confirmation,
@@ -237,6 +241,62 @@ def test_sanitize_premature_booking_verbs_ru_and_kz(phrase: str, forbidden_token
     cleaned, changed = sanitize_premature_lead_acceptance(phrase, "Укажите контакты.")
     assert changed is True
     assert forbidden_token not in cleaned.lower()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_detected"),
+    [
+        ("Отмените мою запись", True),
+        ("Хочу отменить заявку на завтра", True),
+        ("Перенесите запись на субботу", True),
+        ("Можно перезаписаться на другой день?", True),
+        ("Жазылуды болдырмаңыз", True),
+        ("Басқа күнге ауыстырыңызшы", True),
+        ("Нет, не завтра, а в пятницу. И не мойку, а химчистку", False),
+        ("Сколько стоит полировка кузова?", False),
+    ],
+)
+def test_detect_cancel_or_reschedule(text: str, expected_detected: bool) -> None:
+    assert (detect_cancel_or_reschedule(text) is not None) is expected_detected
+
+
+def test_match_services_in_kb_multiple_and_single_with_conjunction(kb) -> None:
+    multi = match_services_in_kb("Хочу мойку, химчистку и полировку", kb)
+    names = [s.service_ru for s in multi]
+    assert names == [
+        "Комплексная детейлинг-мойка (3 фазы)",
+        "Химчистка салона (полная)",
+        "Полировка кузова (восстановительная)",
+    ]
+
+    single = match_services_in_kb("Полировка фар и оклейка бронеплёнкой", kb)
+    assert [s.service_ru for s in single] == ["Полировка фар и оклейка бронеплёнкой"]
+
+
+@pytest.mark.parametrize(
+    ("text", "now_dt", "expected_year", "expected_days"),
+    [
+        ("Запиши на 31 февраля в 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "2027", "28"),
+        ("30 февраля в 14:00", datetime(2027, 12, 28, 12, 0, tzinfo=ALMATY), "2028", "29"),
+        ("31 апреля в 12:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "2027", "30"),
+        ("31.02 в 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "2027", "28"),
+        ("2026-02-31 15:00", datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY), "2026", "28"),
+    ],
+)
+def test_check_impossible_date_uses_correct_year(
+    text: str, now_dt: datetime, expected_year: str, expected_days: str
+) -> None:
+    res = check_impossible_date(text, now_dt)
+    assert res is not None and res.is_valid is False and res.reason == "impossible_date"
+    assert expected_year in res.message_ru and expected_days in res.message_ru
+    assert expected_year in res.message_kz and expected_days in res.message_kz
+
+
+def test_extract_time_of_day_key() -> None:
+    assert extract_time_of_day_key("29.12.2026, 10:00") == "10:00"
+    assert extract_time_of_day_key("30.12.2026, 10:00") == "10:00"
+    assert extract_time_of_day_key("30.12.2026, вечером") == "вечером"
+
 
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from datetime import datetime
 from typing import Any, Callable, Protocol
@@ -23,10 +24,16 @@ from core.schemas import (
     SystemErrorAlert,
 )
 from core.validators import (
+    check_impossible_date,
+    detect_cancel_or_reschedule,
     extract_phone_from_text,
+    extract_time_of_day_key,
+    format_services_canonical,
     guess_language,
     match_service_in_kb,
+    match_services_in_kb,
     normalize_kz_phone,
+    normalize_preferred_time,
     sanitize_booking_confirmation,
     sanitize_free_slot_promise,
     sanitize_premature_lead_acceptance,
@@ -216,10 +223,20 @@ def _duplicate_lead_reply(lang: Language) -> str:
     )
 
 
+def _is_rate_limit_429(exc: Exception) -> bool:
+    for attr in ("code", "status_code"):
+        if getattr(exc, attr, None) == 429:
+            return True
+    msg = str(exc)
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg
+
+
 def _lead_saved_reply(lead: LeadRecord, kb: KnowledgeBaseData, lang: Language) -> str:
     if lang == "kz":
-        matched = match_service_in_kb(lead.service, kb)
-        service_title = (matched.service_kz or lead.service) if matched else lead.service
+        matched = match_services_in_kb(lead.service, kb)
+        service_title = (
+            format_services_canonical(matched, "kz") if matched else lead.service
+        )
         return (
             f"Рахмет, {lead.name}! «{service_title}» қызметіне ({lead.preferred_time}) "
             f"өтініміңіз қабылданып, менеджерге жіберілді — ол {lead.phone} нөмірі арқылы "
@@ -237,6 +254,35 @@ def _escalation_reply(lang: Language) -> str:
     return "Передал ваш вопрос менеджеру, он с вами свяжется."
 
 
+def _format_draft_change_prefix(
+    *,
+    service_changed: bool,
+    time_changed: bool,
+    new_service: str | None,
+    new_time: str | None,
+    kb: KnowledgeBaseData,
+    lang: Language,
+) -> str:
+    parts: list[str] = []
+    if service_changed and new_service:
+        if lang == "kz":
+            matched = match_services_in_kb(new_service, kb)
+            title = format_services_canonical(matched, "kz") if matched else new_service
+            parts.append(f"қызмет — «{title}»")
+        else:
+            parts.append(f"услуга — «{new_service}»")
+    if time_changed and new_time:
+        if lang == "kz":
+            parts.append(f"уақыт — {new_time}")
+        else:
+            parts.append(f"дата/время — {new_time}")
+    if not parts:
+        return ""
+    if lang == "kz":
+        return f"Деректер жаңартылды: {', '.join(parts)}."
+    return f"Обновил данные: {', '.join(parts)}."
+
+
 class AdminAgent:
     """Core dialog processor isolating business rules from messaging channels."""
 
@@ -250,6 +296,7 @@ class AdminAgent:
         timezone_name: str = "Asia/Almaty",
         history_limit: int = 10,
         dedup_window_minutes: int = 60,
+        rate_limit_cooldown_seconds: int = 60,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.llm_client = llm_client
@@ -259,7 +306,10 @@ class AdminAgent:
         self.tz = ZoneInfo(timezone_name)
         self.history_limit = history_limit
         self.dedup_window_minutes = dedup_window_minutes
+        self.rate_limit_cooldown_seconds = rate_limit_cooldown_seconds
         self._now_fn = now_fn
+        self._last_429_user_notice: dict[tuple[str, str], datetime] = {}
+        self._last_429_admin_alert: datetime | None = None
 
     def _now(self) -> datetime:
         if self._now_fn is not None:
@@ -281,6 +331,46 @@ class AdminAgent:
         if msg.has_media:
             media_tag = f"[Клиент отправил {msg.media_type or 'медиа'}]"
             user_text = f"{media_tag} {user_text}".strip()
+
+        draft = self.memory.get_draft(msg.channel, msg.user_id)
+
+        # Code guard 0: cancellation or rescheduling ALWAYS escalates deterministically in code
+        cancel_reason = detect_cancel_or_reschedule(user_text)
+        if cancel_reason is not None:
+            reply_text = _escalation_reply(guessed_lang)
+            client_name = draft.name or msg.user_name
+            phone = normalize_kz_phone(draft.phone) or extract_phone_from_text(user_text)
+
+            self.memory.add_message(msg.channel, msg.user_id, "user", user_text, now_iso)
+            self.memory.add_message(msg.channel, msg.user_id, "assistant", reply_text, now_iso)
+            self.memory.set_muted(
+                msg.channel,
+                msg.user_id,
+                reason=cancel_reason,
+                muted_at=now_iso,
+                client_name=client_name,
+                username=msg.username,
+                phone=phone,
+            )
+            alert = EscalationAlert(
+                channel=msg.channel,
+                user_id=msg.user_id,
+                client_name=client_name,
+                username=msg.username,
+                profile_url=msg.profile_url,
+                phone=phone,
+                reason=cancel_reason,
+                last_message=user_text,
+            )
+            return AgentResult(
+                reply_text=reply_text,
+                is_muted=True,
+                detected_lang=guessed_lang,
+                intent="escalate",
+                escalation_alert=alert,
+                draft=draft,
+                validation_notes=["code_escalation:cancel_or_reschedule"],
+            )
 
         # Load KB (transient error -> fallback + admin alert, DO NOT mute)
         try:
@@ -306,10 +396,9 @@ class AdminAgent:
         history = self.memory.get_recent_messages(
             msg.channel, msg.user_id, limit=self.history_limit
         )
-        draft = self.memory.get_draft(msg.channel, msg.user_id)
         system_prompt = build_system_prompt(kb=kb, draft=draft, now_almaty=now)
 
-        # Call LLM (transient error -> fallback + admin alert, DO NOT mute)
+        # Call LLM (transient error -> fallback + admin alert, DO NOT mute; throttle 429 alerts to 1/min)
         try:
             llm_resp = self.llm_client.generate(
                 system_prompt=system_prompt,
@@ -318,21 +407,41 @@ class AdminAgent:
             )
         except Exception as exc:
             logger.exception("LLM generation failed")
+            reply_out: str | None = _fallback_text(guessed_lang)
+            err_alert: SystemErrorAlert | None = SystemErrorAlert(
+                channel=msg.channel,
+                user_id=msg.user_id,
+                client_name=draft.name or msg.user_name,
+                username=msg.username,
+                profile_url=msg.profile_url,
+                error_source="llm",
+                error_detail=str(exc),
+                last_message=user_text,
+            )
+            err_notes: list[str] = []
+            if _is_rate_limit_429(exc):
+                user_key = (msg.channel, msg.user_id)
+                last_u = self._last_429_user_notice.get(user_key)
+                if last_u is not None and (now - last_u).total_seconds() < self.rate_limit_cooldown_seconds:
+                    reply_out = None
+                    err_notes.append("429_user_notice_throttled")
+                else:
+                    self._last_429_user_notice[user_key] = now
+
+                last_a = self._last_429_admin_alert
+                if last_a is not None and (now - last_a).total_seconds() < self.rate_limit_cooldown_seconds:
+                    err_alert = None
+                    err_notes.append("429_admin_alert_throttled")
+                else:
+                    self._last_429_admin_alert = now
+
             return AgentResult(
-                reply_text=_fallback_text(guessed_lang),
+                reply_text=reply_out,
                 is_muted=False,
                 detected_lang=guessed_lang,
                 draft=draft,
-                error_alert=SystemErrorAlert(
-                    channel=msg.channel,
-                    user_id=msg.user_id,
-                    client_name=draft.name or msg.user_name,
-                    username=msg.username,
-                    profile_url=msg.profile_url,
-                    error_source="llm",
-                    error_detail=str(exc),
-                    last_message=user_text,
-                ),
+                error_alert=err_alert,
+                validation_notes=err_notes,
             )
 
         lang: Language = llm_resp.detected_lang
@@ -348,18 +457,34 @@ class AdminAgent:
             else draft
         )
 
-        # Code guard 1: preferred time must not be in the past or outside KB working hours
-        time_check = (
-            validate_preferred_time(merged_draft.preferred_time, now, kb.work_hours)
-            if is_booking
-            else validate_preferred_time(None, now, kb.work_hours)
-        )
-        if is_booking and not time_check.is_valid:
-            notes.append(f"invalid_preferred_time:{time_check.reason}")
-            merged_draft.preferred_time = None
+        # Code guard 1a: impossible calendar date (checks both extracted time and raw message with right year)
+        impossible_check = None
+        if not is_escalation:
+            impossible_check = check_impossible_date(
+                merged_draft.preferred_time, now
+            ) or check_impossible_date(user_text, now)
+
+        # Code guard 1b: preferred time must not be impossible, in the past, or outside KB working hours
+        if impossible_check is not None:
+            time_check = impossible_check
+            notes.append("invalid_preferred_time:impossible_date")
+            if is_booking:
+                merged_draft.preferred_time = None
             reply_text = (
-                time_check.message_kz if lang == "kz" else time_check.message_ru
+                impossible_check.message_kz if lang == "kz" else impossible_check.message_ru
             )
+        else:
+            time_check = (
+                validate_preferred_time(merged_draft.preferred_time, now, kb.work_hours)
+                if is_booking
+                else validate_preferred_time(None, now, kb.work_hours)
+            )
+            if is_booking and not time_check.is_valid:
+                notes.append(f"invalid_preferred_time:{time_check.reason}")
+                merged_draft.preferred_time = None
+                reply_text = (
+                    time_check.message_kz if lang == "kz" else time_check.message_ru
+                )
 
         # Code guard 2: verify every KZT price mentioned in reply exists in KB
         prices_ok, bad_prices = validate_prices_in_reply(reply_text, kb)
@@ -458,6 +583,7 @@ class AdminAgent:
                     payload_json=lead.model_dump_json(),
                     now=now,
                     window_minutes=self.dedup_window_minutes,
+                    time_of_day_key=extract_time_of_day_key(lead.preferred_time),
                 )
                 if is_dup:
                     lead_duplicate = True
@@ -515,6 +641,52 @@ class AdminAgent:
                 if was_premature:
                     notes.append("premature_lead_acceptance_blocked")
 
+                # Code guard 6: confirm updated service or date/time when changed in active draft
+                service_changed = bool(
+                    draft.service
+                    and merged_draft.service
+                    and draft.service.strip().lower() != merged_draft.service.strip().lower()
+                )
+                new_time_norm = (
+                    normalize_preferred_time(merged_draft.preferred_time, now)
+                    if merged_draft.preferred_time and time_check.is_valid
+                    else None
+                )
+                prev_time_norm = (
+                    normalize_preferred_time(draft.preferred_time, now)
+                    if draft.preferred_time
+                    else None
+                )
+                time_changed = bool(
+                    draft.preferred_time
+                    and new_time_norm
+                    and prev_time_norm != new_time_norm
+                )
+                if service_changed or time_changed:
+                    reply_l = reply_text.lower()
+                    need_service = bool(
+                        service_changed
+                        and merged_draft.service
+                        and merged_draft.service.lower() not in reply_l
+                    )
+                    need_time = bool(
+                        time_changed
+                        and new_time_norm
+                        and new_time_norm.lower() not in reply_l
+                    )
+                    if need_service or need_time:
+                        prefix = _format_draft_change_prefix(
+                            service_changed=service_changed,
+                            time_changed=time_changed,
+                            new_service=merged_draft.service,
+                            new_time=new_time_norm,
+                            kb=kb,
+                            lang=lang,
+                        )
+                        if prefix:
+                            reply_text = f"{prefix} {reply_text}".strip()
+                            notes.append("draft_update_confirmed")
+
                 self.memory.save_draft(msg.channel, msg.user_id, merged_draft, now_iso)
         else:
             # Non-booking (faq/smalltalk): never create a lead or overwrite draft; still block premature acceptance
@@ -569,11 +741,21 @@ class AdminAgent:
             if incoming.service and incoming.service.strip()
             else existing.service
         )
-        if raw_service:
-            matched = match_service_in_kb(raw_service, kb)
-            service = matched.service_ru if matched else raw_service
+        # Preserve ALL services if client listed multiple (unless replacing with "не X, а Y" / "вместо")
+        has_replacement_negation = bool(
+            re.search(r"\b(?:не\s+\w+|вместо|емес)\b", user_text, re.IGNORECASE)
+        )
+        user_services = (
+            [] if has_replacement_negation else match_services_in_kb(user_text, kb)
+        )
+        incoming_services = match_services_in_kb(raw_service, kb) if raw_service else []
+
+        if len(user_services) > 1 and len(user_services) > len(incoming_services):
+            service: str | None = format_services_canonical(user_services, "ru")
+        elif incoming_services:
+            service = format_services_canonical(incoming_services, "ru")
         else:
-            service = None
+            service = raw_service
 
         preferred_time = (
             incoming.preferred_time.strip()

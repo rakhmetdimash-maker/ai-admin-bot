@@ -892,5 +892,264 @@ def test_lead_saves_exact_almaty_date_across_utc_midnight(tmp_path: Path) -> Non
     assert len(saved) == 1 and saved[0]["preferred_time"] == "30.12.2026, 15:00"
 
 
+def test_cancel_and_reschedule_always_escalate_in_code_without_saying_cancelled(
+    tmp_path: Path,
+) -> None:
+    """Requirement 1: cancel/reschedule escalates deterministically in code without calling LLM or saying 'отменено'."""
+    llm = QueueFakeLLM([])
+    agent, memory, _ = _make_agent(tmp_path, llm)
+
+    r_cancel = agent.handle_message(
+        IncomingMessage(
+            user_id="u_cancel",
+            text="Отмените мою запись",
+            user_name="Дима",
+            username="dima_kz",
+        )
+    )
+    assert r_cancel.intent == "escalate"
+    assert r_cancel.is_muted is True
+    assert r_cancel.escalation_alert is not None
+    assert "отмен" not in (r_cancel.reply_text or "").lower()
+    assert r_cancel.reply_text == "Передал ваш вопрос менеджеру, он с вами свяжется."
+    assert len(llm.calls) == 0
+
+    assert memory.unmute("telegram", "u_cancel") is True
+
+    r_resched = agent.handle_message(
+        IncomingMessage(user_id="u_cancel", text="Перенесите мою запись на пятницу")
+    )
+    assert r_resched.intent == "escalate"
+    assert r_resched.is_muted is True
+    assert r_resched.escalation_alert is not None
+    assert r_resched.reply_text == "Передал ваш вопрос менеджеру, он с вами свяжется."
+    assert len(llm.calls) == 0
+
+
+def test_repeat_lead_same_phone_service_time_of_day_does_not_shift_day_or_duplicate(
+    tmp_path: Path,
+) -> None:
+    """Requirement 2: repeating 'на 10 утра' must NOT shift to next day and create a duplicate lead."""
+    now_t = [datetime(2026, 12, 29, 1, 1, 2, tzinfo=ALMATY)]
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77234253765",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="29.12.2026, 10:00",
+                ),
+                is_lead_complete=True,
+            ),
+            # On repeat 15s later, LLM shifts to next day 30.12.2026, 10:00
+            AgentResponse(
+                reply_text="Ок",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77234253765",
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="30.12.2026, 10:00",
+                ),
+                is_lead_complete=True,
+            ),
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm)
+    agent._now_fn = lambda: now_t[0]
+
+    r1 = agent.handle_message(
+        IncomingMessage(user_id="u_rep", text="запиши меня на автомойку на 10 утра дима +77234253765")
+    )
+    assert r1.lead_created is not None
+    assert r1.lead_created.preferred_time == "29.12.2026, 10:00"
+    assert len(repo.list_mock_leads()) == 1
+
+    now_t[0] = datetime(2026, 12, 29, 1, 1, 17, tzinfo=ALMATY)
+    r2 = agent.handle_message(
+        IncomingMessage(user_id="u_rep", text="запиши меня на автомойку на 10 утра дима +77234253765")
+    )
+    assert r2.lead_duplicate is True
+    assert r2.lead_created is None
+    assert "duplicate_lead_blocked" in r2.validation_notes
+    assert len(repo.list_mock_leads()) == 1
+
+
+def test_429_rate_limit_errors_throttled_to_once_per_minute(tmp_path: Path) -> None:
+    """Requirement 3b: 429 fallback to client and alert to admin are sent at most once per minute."""
+    now_t = [datetime(2026, 12, 29, 12, 0, 0, tzinfo=ALMATY)]
+
+    class RateLimitError(Exception):
+        code = 429
+
+    llm = QueueFakeLLM(
+        [
+            RateLimitError("429 RESOURCE_EXHAUSTED"),
+            RateLimitError("429 RESOURCE_EXHAUSTED"),
+            RateLimitError("429 RESOURCE_EXHAUSTED"),
+        ]
+    )
+    agent, memory, _ = _make_agent(tmp_path, llm)
+    agent._now_fn = lambda: now_t[0]
+
+    r1 = agent.handle_message(IncomingMessage(user_id="u_429t", text="привет"))
+    assert r1.reply_text is not None and r1.error_alert is not None
+    assert r1.is_muted is False and memory.is_muted("telegram", "u_429t") is False
+
+    # 15 seconds later -> throttled for both client and admin
+    now_t[0] = datetime(2026, 12, 29, 12, 0, 15, tzinfo=ALMATY)
+    r2 = agent.handle_message(IncomingMessage(user_id="u_429t", text="ещё раз"))
+    assert r2.reply_text is None and r2.error_alert is None
+    assert "429_user_notice_throttled" in r2.validation_notes
+    assert "429_admin_alert_throttled" in r2.validation_notes
+    assert r2.is_muted is False
+
+    # After 65 seconds -> allowed again
+    now_t[0] = datetime(2026, 12, 29, 12, 1, 5, tzinfo=ALMATY)
+    r3 = agent.handle_message(IncomingMessage(user_id="u_429t", text="снова"))
+    assert r3.reply_text is not None and r3.error_alert is not None
+
+
+def test_message_debouncer_coalesces_consecutive_messages() -> None:
+    """Requirement 3a: consecutive messages within debounce window coalesce into one request."""
+    import asyncio
+    from channels.telegram_bot import MessageDebouncer
+
+    async def _run() -> list[IncomingMessage]:
+        debouncer = MessageDebouncer(delay_seconds=0.05)
+        flushed: list[IncomingMessage] = []
+
+        async def _on_flush(msg: IncomingMessage, ctx: Any) -> None:
+            flushed.append(msg)
+
+        for chunk in ("f", "g", "r", "сколько стоит мойка?"):
+            await debouncer.push(
+                IncomingMessage(user_id="u_burst", text=chunk),
+                None,
+                _on_flush,
+            )
+            await asyncio.sleep(0.01)
+
+        await asyncio.sleep(0.12)
+        return flushed
+
+    results = asyncio.run(_run())
+    assert len(results) == 1
+    assert results[0].text == "f\ng\nr\nсколько стоит мойка?"
+
+
+def test_multiple_services_are_all_saved_in_lead(tmp_path: Path) -> None:
+    """Requirement 4: requesting multiple services preserves ALL of them in the saved lead."""
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Хорошо!",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    phone="+77011234567",
+                    # Even if LLM only extracts one service, code preserves all 3 from user_text
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 14:00",
+                ),
+                is_lead_complete=True,
+            )
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm)
+    res = agent.handle_message(
+        IncomingMessage(
+            user_id="u_multi",
+            text="Хочу мойку, химчистку и полировку, завтра в 14:00, Дима +77011234567",
+        )
+    )
+    assert res.lead_created is not None
+    expected_services = (
+        "Комплексная детейлинг-мойка (3 фазы), "
+        "Химчистка салона (полная), "
+        "Полировка кузова (восстановительная)"
+    )
+    assert res.lead_created.service == expected_services
+    assert expected_services in (res.reply_text or "")
+    assert repo.list_mock_leads()[0]["service"] == expected_services
+
+
+def test_changing_service_and_date_confirms_new_values_in_reply(tmp_path: Path) -> None:
+    """Requirement 5: changing service or date in an active draft explicitly confirms updated data."""
+    now_mon = datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY)
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="Подскажите имя и номер телефона.",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    service="Комплексная детейлинг-мойка (3 фазы)",
+                    preferred_time="завтра в 20:50",
+                ),
+                is_lead_complete=False,
+            ),
+            # User changes both service and date; LLM forgets to confirm the changes
+            AgentResponse(
+                reply_text="Укажите, пожалуйста, ваш номер телефона.",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(
+                    name="Дима",
+                    service="Химчистка салона (полная)",
+                    preferred_time="в пятницу",
+                ),
+                is_lead_complete=False,
+            ),
+        ]
+    )
+    agent, memory, _ = _make_agent(tmp_path, llm, now_dt=now_mon)
+
+    agent.handle_message(IncomingMessage(user_id="u_chg", text="Хочу мойку завтра в 20:50"))
+    r2 = agent.handle_message(
+        IncomingMessage(
+            user_id="u_chg", text="Нет, не завтра, а в пятницу. И не мойку, а химчистку"
+        )
+    )
+    assert r2.lead_created is None
+    assert "draft_update_confirmed" in r2.validation_notes
+    assert "Химчистка салона (полная)" in (r2.reply_text or "")
+    assert "01.01.2027" in (r2.reply_text or "")
+    assert memory.get_draft("telegram", "u_chg").service == "Химчистка салона (полная)"
+
+
+def test_impossible_date_31_february_rejected_in_code_with_correct_year(tmp_path: Path) -> None:
+    """Requirement 6: '31 февраля' on 2026-12-28 is rejected in code with year 2027 (not 2026)."""
+    now_dec = datetime(2026, 12, 28, 12, 0, tzinfo=ALMATY)
+    llm = QueueFakeLLM(
+        [
+            AgentResponse(
+                reply_text="В феврале 2026 года только 28 дней.",
+                detected_lang="ru",
+                intent="booking",
+                lead_data=LeadData(service="Комплексная детейлинг-мойка (3 фазы)"),
+                is_lead_complete=False,
+            )
+        ]
+    )
+    agent, _, repo = _make_agent(tmp_path, llm, now_dt=now_dec)
+    res = agent.handle_message(
+        IncomingMessage(user_id="u_feb", text="Запиши на 31 февраля в 15:00")
+    )
+    assert res.lead_created is None
+    assert len(repo.list_mock_leads()) == 0
+    assert "invalid_preferred_time:impossible_date" in res.validation_notes
+    assert "2027" in (res.reply_text or "")
+    assert "2026" not in (res.reply_text or "")
+    assert "28" in (res.reply_text or "")
+
+
+
 
 

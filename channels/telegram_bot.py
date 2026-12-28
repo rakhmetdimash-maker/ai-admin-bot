@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from html import escape
+from typing import Any, Awaitable, Callable
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -22,6 +23,75 @@ from core.agent import AdminAgent
 from core.schemas import IncomingMessage
 
 logger = logging.getLogger(__name__)
+
+
+class MessageDebouncer:
+    """Coalesces rapid consecutive messages from the same user within `delay_seconds` into one turn."""
+
+    def __init__(self, delay_seconds: float = 2.5) -> None:
+        self.delay_seconds = delay_seconds
+        self._buffers: dict[str, list[tuple[IncomingMessage, Any]]] = {}
+        self._timers: dict[str, asyncio.Task[None]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    @staticmethod
+    def merge_batch(batch: list[tuple[IncomingMessage, Any]]) -> tuple[IncomingMessage, Any]:
+        texts = [item.text.strip() for item, _ in batch if item.text and item.text.strip()]
+        has_media = any(item.has_media for item, _ in batch)
+        media_type = next((item.media_type for item, _ in batch if item.has_media and item.media_type), None)
+        last_incoming, last_ctx = batch[-1]
+        merged = IncomingMessage(
+            channel=last_incoming.channel,
+            user_id=last_incoming.user_id,
+            text="\n".join(texts),
+            user_name=last_incoming.user_name,
+            username=last_incoming.username,
+            profile_url=last_incoming.profile_url,
+            has_media=has_media,
+            media_type=media_type,
+        )
+        return merged, last_ctx
+
+    async def push(
+        self,
+        incoming: IncomingMessage,
+        context: Any,
+        on_flush: Callable[[IncomingMessage, Any], Awaitable[None]],
+    ) -> None:
+        uid = incoming.user_id
+        self._buffers.setdefault(uid, []).append((incoming, context))
+
+        prev_task = self._timers.get(uid)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+
+        async def _delayed_flush() -> None:
+            try:
+                await asyncio.sleep(self.delay_seconds)
+            except asyncio.CancelledError:
+                return
+
+            batch = self._buffers.pop(uid, [])
+            self._timers.pop(uid, None)
+            if not batch:
+                return
+
+            merged, last_ctx = self.merge_batch(batch)
+            lock = self._locks.setdefault(uid, asyncio.Lock())
+            async with lock:
+                try:
+                    await on_flush(merged, last_ctx)
+                except Exception:
+                    logger.exception("Error while processing debounced batch for user %s", uid)
+
+        self._timers[uid] = asyncio.create_task(_delayed_flush())
+
+    def cancel_all(self) -> None:
+        for task in self._timers.values():
+            if not task.done():
+                task.cancel()
+        self._timers.clear()
+        self._buffers.clear()
 
 
 def build_incoming_from_telegram(message: Message) -> IncomingMessage | None:
@@ -77,11 +147,13 @@ class TelegramChannel(BaseChannel):
         bot_token: str,
         admin_chat_id: int | None,
         agent: AdminAgent,
+        debounce_seconds: float = 2.5,
     ) -> None:
         if not bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN is required to start TelegramChannel.")
         self.admin_chat_id = admin_chat_id
         self.agent = agent
+        self.debouncer = MessageDebouncer(delay_seconds=debounce_seconds)
         self.bot = Bot(
             token=bot_token,
             default=DefaultBotProperties(parse_mode=ParseMode.HTML),
@@ -187,15 +259,7 @@ class TelegramChannel(BaseChannel):
                 f"🔁 Повторная отправка заявок завершена: отправлено <b>{sent}</b>, ошибок <b>{failed}</b>."
             )
 
-        @self.router.message(F.text | F.photo | F.video | F.voice | F.audio | F.document)
-        async def handle_client_message(message: Message) -> None:
-            # Ignore admin commands or unrecognized slash commands from admin chat
-            if message.text and message.text.startswith("/"):
-                return
-            incoming = build_incoming_from_telegram(message)
-            if incoming is None:
-                return
-
+        async def _process_incoming(incoming: IncomingMessage, message: Message) -> None:
             result = await asyncio.to_thread(self.agent.handle_message, incoming)
 
             if result.reply_text:
@@ -214,6 +278,16 @@ class TelegramChannel(BaseChannel):
 
             if result.error_alert is not None:
                 await self.notify_admin(format_error_alert(result.error_alert))
+
+        @self.router.message(F.text | F.photo | F.video | F.voice | F.audio | F.document)
+        async def handle_client_message(message: Message) -> None:
+            # Ignore admin commands or unrecognized slash commands from admin chat
+            if message.text and message.text.startswith("/"):
+                return
+            incoming = build_incoming_from_telegram(message)
+            if incoming is None:
+                return
+            await self.debouncer.push(incoming, message, _process_incoming)
 
     async def send_message(self, user_id: str, text: str) -> None:
         await self.bot.send_message(chat_id=int(user_id), text=escape(text))
@@ -236,4 +310,5 @@ class TelegramChannel(BaseChannel):
         try:
             await self.dp.start_polling(self.bot)
         finally:
+            self.debouncer.cancel_all()
             await self.bot.session.close()

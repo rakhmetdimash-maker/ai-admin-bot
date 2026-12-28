@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import calendar
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -152,6 +153,95 @@ def match_service_in_kb(service_name: str | None, kb: KnowledgeBaseData) -> Pric
     return best_item if best_score >= 1 else None
 
 
+_MULTI_SERVICE_PRIMARY_SPLIT_RE = re.compile(r"[,;+\n]+")
+_MULTI_SERVICE_CONJ_SPLIT_RE = re.compile(r"\s+(?:и|және|мен|бен|пен)\s+", re.IGNORECASE)
+
+
+def match_services_in_kb(service_text: str | None, kb: KnowledgeBaseData) -> list[PriceItem]:
+    """Match one or multiple services from `service_text` against the KB, preserving order."""
+    if not service_text or not service_text.strip():
+        return []
+    cleaned = service_text.strip()
+    cleaned_l = cleaned.lower()
+
+    # Exact match to a single canonical service (including names containing "и", e.g. "Полировка фар и оклейка...")
+    for item in kb.prices:
+        for cand in (item.service_ru, item.service_kz):
+            if cand and cleaned_l == cand.strip().lower():
+                return [item]
+
+    chunks = [c.strip() for c in _MULTI_SERVICE_PRIMARY_SPLIT_RE.split(cleaned) if c.strip()]
+    subparts: list[str] = []
+    for chunk in chunks:
+        chunk_l = chunk.lower()
+        exact_chunk = any(
+            cand and (chunk_l == cand.strip().lower() or chunk_l in cand.strip().lower())
+            for item in kb.prices
+            for cand in (item.service_ru, item.service_kz)
+        )
+        if exact_chunk:
+            subparts.append(chunk)
+        else:
+            parts = [p.strip() for p in _MULTI_SERVICE_CONJ_SPLIT_RE.split(chunk) if p.strip()]
+            subparts.extend(parts or [chunk])
+
+    matched: list[PriceItem] = []
+    seen: set[str] = set()
+    for part in subparts:
+        item = match_service_in_kb(part, kb)
+        if item is not None and item.service_ru not in seen:
+            seen.add(item.service_ru)
+            matched.append(item)
+    return matched
+
+
+def format_services_canonical(items: list[PriceItem], lang: Language = "ru") -> str:
+    if lang == "kz":
+        return ", ".join((item.service_kz or item.service_ru) for item in items)
+    return ", ".join(item.service_ru for item in items)
+
+
+# --- Code-level cancel / reschedule escalation detector (RU & KZ) ---
+
+_CANCEL_RE = re.compile(
+    r"(?:"
+    r"\bотмен(?:и|ите|ить|а|яю|яйте|ить\s+бы)\b"
+    r"|\bотказ(?:ываюсь|аться)\s+от\s+(?:запис\w*|заявк\w*)"
+    r"|\b(?:убери(?:те)?|удали(?:те)?)\s+(?:мою\s+)?(?:запис\w*|заявк\w*)"
+    r"|\bне\s+(?:смогу\s+)?приед\w+|\bне\s+смогу\s+приехать\b"
+    r"|\bжазылуды\s+(?:болдырма\w*|алып\s+таста\w*|өшір\w*)"
+    r"|\bжазылудан\s+бас\s+тарт\w*"
+    r"|\bөтінімді\s+болдырма\w*"
+    r"|\bболдырмаңыз\b"
+    r"|\bкеле\s+алмаймын\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_RESCHEDULE_RE = re.compile(
+    r"(?:"
+    r"\bперенес(?:и|ите|ти|ё|е)\w*\b"
+    r"|\bперенос\s+(?:моей\s+)?(?:запис\w*|заявк\w*|встреч\w*)"
+    r"|\bперезапис\w+\b"
+    r"|\b(?:поменять|изменить|сдвинуть)\s+(?:время|дату)\s+(?:моей\s+)?(?:запис\w*|заявк\w*)"
+    r"|\b(?:жазылуды|өтінімді)\s+(?:басқа\s+күнге|басқа\s+уақытқа)?\s*ауыстыр\w*"
+    r"|\b(?:басқа\s+күнге|басқа\s+уақытқа)\s+ауыстыр\w*"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_cancel_or_reschedule(text: str) -> str | None:
+    """Return escalation reason if client asks to cancel or reschedule a booking, else None."""
+    if not text:
+        return None
+    if _CANCEL_RE.search(text):
+        return "Запрос клиента на отмену записи"
+    if _RESCHEDULE_RE.search(text):
+        return "Запрос клиента на перенос записи"
+    return None
+
+
 # --- Preferred time validation (past date/time & outside KB work hours) ---
 
 _MONTHS_MAP: dict[str, int] = {
@@ -220,9 +310,150 @@ _NIGHT_WORDS_RE = re.compile(
 @dataclass
 class TimeValidationResult:
     is_valid: bool
-    reason: Literal["ok", "in_past", "outside_hours"] = "ok"
+    reason: Literal["ok", "in_past", "outside_hours", "impossible_date"] = "ok"
     message_ru: str = ""
     message_kz: str = ""
+
+
+_MONTH_NAMES_RU_GEN: dict[int, str] = {
+    1: "января",
+    2: "февраля",
+    3: "марта",
+    4: "апреля",
+    5: "мая",
+    6: "июня",
+    7: "июля",
+    8: "августа",
+    9: "сентября",
+    10: "октября",
+    11: "ноября",
+    12: "декабря",
+}
+
+_MONTH_NAMES_RU_PREP: dict[int, str] = {
+    1: "январе",
+    2: "феврале",
+    3: "марте",
+    4: "апреле",
+    5: "мае",
+    6: "июне",
+    7: "июле",
+    8: "августе",
+    9: "сентябре",
+    10: "октябре",
+    11: "ноябре",
+    12: "декабре",
+}
+
+_MONTH_NAMES_KZ: dict[int, str] = {
+    1: "қаңтар",
+    2: "ақпан",
+    3: "наурыз",
+    4: "сәуір",
+    5: "мамыр",
+    6: "маусым",
+    7: "шілде",
+    8: "тамыз",
+    9: "қыркүйек",
+    10: "қазан",
+    11: "қараша",
+    12: "желтоқсан",
+}
+
+
+def _resolve_target_year(month_val: int, today: date, explicit_year: int | None) -> int:
+    if explicit_year is not None:
+        return explicit_year
+    return today.year + 1 if month_val < today.month else today.year
+
+
+def _impossible_date_result(
+    day_val: int, month_val: int, year_val: int
+) -> TimeValidationResult:
+    if 1 <= month_val <= 12:
+        max_days = calendar.monthrange(year_val, month_val)[1]
+        m_gen = _MONTH_NAMES_RU_GEN[month_val]
+        m_prep = _MONTH_NAMES_RU_PREP[month_val]
+        m_kz = _MONTH_NAMES_KZ[month_val]
+        return TimeValidationResult(
+            is_valid=False,
+            reason="impossible_date",
+            message_ru=(
+                f"Даты {day_val} {m_gen} {year_val} года не существует "
+                f"(в {m_prep} {year_val} года только {max_days} дней). "
+                f"Выберите, пожалуйста, другую дату."
+            ),
+            message_kz=(
+                f"{year_val} жылдың {day_val} {m_kz} деген күні жоқ "
+                f"({year_val} жылдың {m_kz} айында {max_days} күн ғана бар). "
+                f"Басқа күн таңдаңызшы."
+            ),
+        )
+    return TimeValidationResult(
+        is_valid=False,
+        reason="impossible_date",
+        message_ru="Указана несуществующая дата. Подскажите, пожалуйста, корректную дату.",
+        message_kz="Көрсетілген күн дұрыс емес. Басқа дұрыс күнді жазыңызшы.",
+    )
+
+
+def check_impossible_date(text: str | None, now: datetime) -> TimeValidationResult | None:
+    """Detect impossible calendar dates (e.g. '31 февраля') with the correct upcoming year."""
+    if not text or not text.strip():
+        return None
+    today = now.date()
+
+    # 1. Explicit ISO YYYY-MM-DD
+    for m_iso in _ISO_DATE_RE.finditer(text):
+        y, m, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        if not (1 <= m <= 12):
+            return _impossible_date_result(d, m, y)
+        if not (1 <= d <= calendar.monthrange(y, m)[1]):
+            return _impossible_date_result(d, m, y)
+
+    # 2. Numeric DD.MM(.YYYY) / DD/MM(/YYYY)
+    for m_dmy in _DMY_DATE_RE.finditer(text):
+        d, m = int(m_dmy.group(1)), int(m_dmy.group(2))
+        year_raw = m_dmy.group(3)
+        explicit_year = (
+            int(year_raw) + (2000 if len(year_raw) == 2 else 0) if year_raw else None
+        )
+        y = _resolve_target_year(m, today, explicit_year)
+        if not (1 <= m <= 12):
+            return _impossible_date_result(d, m, y)
+        if not (1 <= d <= calendar.monthrange(y, m)[1]):
+            return _impossible_date_result(d, m, y)
+
+    # 3. Named month ("31 февраля", "31 ақпан", optionally followed by a 4-digit year)
+    for m_word in _WORD_DATE_RE.finditer(text):
+        d = int(m_word.group(1))
+        month_word = m_word.group(2).lower()
+        for prefix, month_num in _MONTHS_MAP.items():
+            if month_word.startswith(prefix):
+                if prefix == "ма" and not month_word.startswith(("мая", "май", "мае")):
+                    continue
+                tail = text[m_word.end() : m_word.end() + 12]
+                ym = re.match(r"\s*(\d{4})\b", tail)
+                explicit_year = int(ym.group(1)) if ym else None
+                y = _resolve_target_year(month_num, today, explicit_year)
+                if not (1 <= d <= calendar.monthrange(y, month_num)[1]):
+                    return _impossible_date_result(d, month_num, y)
+                break
+
+    return None
+
+
+def extract_time_of_day_key(preferred_time: str | None) -> str:
+    """Extract normalized clock time ('10:00') or day period ('вечером') independent of calendar date."""
+    if not preferred_time or not preferred_time.strip():
+        return ""
+    clock = _parse_time_component(preferred_time)
+    if clock is not None:
+        return f"{clock[0]:02d}:{clock[1]:02d}"
+    period = _extract_day_period(preferred_time)
+    if period is not None:
+        return period
+    return " ".join(preferred_time.strip().lower().split())
 
 
 _WEEKDAYS_MAP: dict[str, int] = {
@@ -411,6 +642,11 @@ def validate_preferred_time(
     text = raw_time.strip()
     lowered = text.lower()
     hours_label = work_hours.format_range() if work_hours else "графику работы студии"
+
+    # 0. Impossible calendar date (e.g. "31 февраля" -> checks exact upcoming year)
+    impossible = check_impossible_date(text, now)
+    if impossible is not None:
+        return impossible
 
     parsed_date, is_past_word = _parse_date_component(text, now.date())
     parsed_clock = _parse_time_component(text)
@@ -821,8 +1057,10 @@ def validate_lead_completeness(
     elif not norm_phone:
         invalid.append("phone")
 
-    matched_service = match_service_in_kb(draft.service, kb)
-    canonical_service = matched_service.service_ru if matched_service else None
+    matched_services = match_services_in_kb(draft.service, kb)
+    canonical_service = (
+        format_services_canonical(matched_services, "ru") if matched_services else None
+    )
     if not draft.service or not draft.service.strip():
         missing.append("service")
     elif not canonical_service:
