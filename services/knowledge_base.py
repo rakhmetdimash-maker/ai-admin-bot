@@ -170,7 +170,11 @@ def _parse_work_hours(faq_items: list[FaqItem]) -> WorkHours | None:
         if not match:
             continue
         open_h, open_m, close_h, close_m = (int(g) for g in match.groups())
-        if not (0 <= open_h <= 23 and 0 <= open_m <= 59 and 0 <= close_h <= 24 and 0 <= close_m <= 59):
+        valid_open = 0 <= open_h <= 23 and 0 <= open_m <= 59
+        valid_close = (0 <= close_h <= 23 and 0 <= close_m <= 59) or (
+            close_h == 24 and close_m == 0
+        )
+        if not (valid_open and valid_close):
             continue
 
         lowered = combined.lower()

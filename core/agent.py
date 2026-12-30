@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Protocol
@@ -310,6 +311,7 @@ class AdminAgent:
         self.dedup_window_minutes = dedup_window_minutes
         self.rate_limit_cooldown_seconds = rate_limit_cooldown_seconds
         self._now_fn = now_fn
+        self._rate_limit_lock = threading.Lock()
         self._last_429_user_notice: dict[tuple[str, str], datetime] = {}
         self._last_429_admin_alert: datetime | None = None
 
@@ -480,19 +482,20 @@ class AdminAgent:
             err_notes: list[str] = []
             if _is_rate_limit_429(exc):
                 user_key = (msg.channel, msg.user_id)
-                last_u = self._last_429_user_notice.get(user_key)
-                if last_u is not None and (now - last_u).total_seconds() < self.rate_limit_cooldown_seconds:
-                    reply_out = None
-                    err_notes.append("429_user_notice_throttled")
-                else:
-                    self._last_429_user_notice[user_key] = now
+                with self._rate_limit_lock:
+                    last_u = self._last_429_user_notice.get(user_key)
+                    if last_u is not None and (now - last_u).total_seconds() < self.rate_limit_cooldown_seconds:
+                        reply_out = None
+                        err_notes.append("429_user_notice_throttled")
+                    else:
+                        self._last_429_user_notice[user_key] = now
 
-                last_a = self._last_429_admin_alert
-                if last_a is not None and (now - last_a).total_seconds() < self.rate_limit_cooldown_seconds:
-                    err_alert = None
-                    err_notes.append("429_admin_alert_throttled")
-                else:
-                    self._last_429_admin_alert = now
+                    last_a = self._last_429_admin_alert
+                    if last_a is not None and (now - last_a).total_seconds() < self.rate_limit_cooldown_seconds:
+                        err_alert = None
+                        err_notes.append("429_admin_alert_throttled")
+                    else:
+                        self._last_429_admin_alert = now
 
             return AgentResult(
                 reply_text=reply_out,

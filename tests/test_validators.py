@@ -394,3 +394,62 @@ def test_sqlite_memory_enables_wal_mode(tmp_path) -> None:
 def test_my_phone_check():
     assert normalize_kz_phone("8 747 123 45 67") == "+77471234567"
     assert normalize_kz_phone("+7 700 770 07 70") is None
+
+
+def test_parse_work_hours_rejects_invalid_24_59_and_accepts_24_00() -> None:
+    from services.knowledge_base import FaqItem, _parse_work_hours
+
+    bad = _parse_work_hours(
+        [FaqItem(topic="schedule", question_ru="График", answer_ru="Ежедневно 09:00–24:59")]
+    )
+    assert bad is None
+
+    ok = _parse_work_hours(
+        [FaqItem(topic="schedule", question_ru="График", answer_ru="Ежедневно 09:00–24:00")]
+    )
+    assert ok is not None and ok.close_hour == 24 and ok.close_minute == 0
+
+
+def test_sqlite_connect_closes_connection_on_exit(tmp_path) -> None:
+    import sqlite3
+    from core.memory import ConversationMemory
+
+    mem = ConversationMemory(tmp_path / "close_test.db")
+    with mem._connect() as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+def test_leads_repo_uses_raw_value_input_option(tmp_path) -> None:
+    from services.leads_repo import LeadRecord, LeadsRepository
+
+    calls: list[tuple[list[str], str]] = []
+
+    class FakeWorksheet:
+        def row_values(self, idx: int) -> list[str]:
+            return []
+
+        def append_row(self, values: list[str], value_input_option: str = "") -> None:
+            calls.append((values, value_input_option))
+
+    creds_file = tmp_path / "service_account.json"
+    creds_file.write_text("{}", encoding="utf-8")
+    repo = LeadsRepository(
+        use_mock=False,
+        spreadsheet_id="sheet123",
+        credentials_file=creds_file,
+    )
+    repo._get_worksheet = lambda *, force_reauth=False: FakeWorksheet()  # type: ignore[method-assign]
+    repo.save_lead(
+        LeadRecord(
+            created_at="2026-12-30 21:00:00",
+            channel="telegram",
+            name="=HYPERLINK(\"http://evil\")",
+            phone="+77011234567",
+            service="Мойка",
+            preferred_time="31.12.2026, 15:00",
+        )
+    )
+    assert len(calls) == 2
+    assert all(opt == "RAW" for _, opt in calls)

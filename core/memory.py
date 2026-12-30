@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,11 +22,16 @@ class ConversationMemory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 15000;")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -254,29 +261,6 @@ class ConversationMemory:
         return [dict(r) for r in rows]
 
     # --- Lead Deduplication & Pending Retry Queue (single table) ---
-
-    @staticmethod
-    def build_dedup_key(
-        channel: str,
-        user_id: str,
-        phone: str,
-        service: str,
-        preferred_time: str,
-        now: datetime,
-        window_minutes: int = 60,
-    ) -> str:
-        bucket = int(now.timestamp()) // max(window_minutes * 60, 60)
-        raw = "|".join(
-            [
-                channel.strip().lower(),
-                user_id.strip(),
-                phone.strip(),
-                service.strip().lower(),
-                " ".join(preferred_time.strip().lower().split()),
-                str(bucket),
-            ]
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get_latest_submission(
         self,

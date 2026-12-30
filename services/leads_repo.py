@@ -123,9 +123,9 @@ class LeadsRepository:
                 ws = self._get_worksheet(force_reauth=True)
             if not self._headers_ensured:
                 if not ws.row_values(1):
-                    ws.append_row(LEADS_HEADERS, value_input_option="USER_ENTERED")
+                    ws.append_row(LEADS_HEADERS, value_input_option="RAW")
                 self._headers_ensured = True
-            ws.append_row(lead.to_sheet_row(), value_input_option="USER_ENTERED")
+            ws.append_row(lead.to_sheet_row(), value_input_option="RAW")
         except Exception as exc:
             raise LeadsRepoError(
                 f"Failed to append lead to Google Sheets: {exc}"
