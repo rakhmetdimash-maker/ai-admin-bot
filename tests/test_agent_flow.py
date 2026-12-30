@@ -750,7 +750,7 @@ def test_faq_after_booking_escalation_and_resume_does_not_create_phantom_lead(
 
     r1 = agent.handle_message(
         IncomingMessage(
-            user_id="1343972779",
+            user_id="u_post_mute_1",
             text="Хочу на комплексную мойку завтра в 15:00, меня зовут Димаш, +7 701 123 45 67",
         )
     )
@@ -759,23 +759,23 @@ def test_faq_after_booking_escalation_and_resume_does_not_create_phantom_lead(
 
     r2 = agent.handle_message(
         IncomingMessage(
-            user_id="1343972779",
+            user_id="u_post_mute_1",
             text="Полировка 65 тысяч дорого, давайте за 45к?",
         )
     )
     assert r2.is_muted is True and r2.escalation_alert is not None
-    assert memory.get_draft("telegram", "1343972779") == LeadData()
+    assert memory.get_draft("telegram", "u_post_mute_1") == LeadData()
 
-    assert memory.unmute("telegram", "1343972779") is True
+    assert memory.unmute("telegram", "u_post_mute_1") is True
 
     r3 = agent.handle_message(
-        IncomingMessage(user_id="1343972779", text="Каспи принимаете?")
+        IncomingMessage(user_id="u_post_mute_1", text="Каспи принимаете?")
     )
     assert r3.lead_created is None
     assert r3.intent == "faq"
     assert "kaspi" in (r3.reply_text or "").lower()
     assert len(repo.list_mock_leads()) == 1
-    assert memory.get_draft("telegram", "1343972779") == LeadData()
+    assert memory.get_draft("telegram", "u_post_mute_1") == LeadData()
 
 
 def test_faq_mid_booking_preserves_existing_draft_without_creating_lead(tmp_path: Path) -> None:

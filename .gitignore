@@ -224,6 +224,8 @@ __marimo__/
 
 # Project runtime data & credentials
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 data/mock_leads.json

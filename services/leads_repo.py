@@ -66,6 +66,8 @@ class LeadsRepository:
         self.mock_leads_path = Path(mock_leads_path)
         self.spreadsheet_id = spreadsheet_id
         self.credentials_file = Path(credentials_file)
+        self._gspread_client: gspread.Client | None = None
+        self._headers_ensured: bool = False
 
     def save_lead(self, lead: LeadRecord) -> None:
         if self.use_mock:
@@ -98,6 +100,15 @@ class LeadsRepository:
                 f"Failed to write mock lead to {self.mock_leads_path}: {exc}"
             ) from exc
 
+    def _get_worksheet(self, *, force_reauth: bool = False) -> gspread.Worksheet:
+        if force_reauth or self._gspread_client is None:
+            creds = Credentials.from_service_account_file(
+                str(self.credentials_file), scopes=SCOPES
+            )
+            self._gspread_client = gspread.authorize(creds)
+        sheet = self._gspread_client.open_by_key(self.spreadsheet_id)
+        return sheet.worksheet("Leads")
+
     def _save_sheet(self, lead: LeadRecord) -> None:
         if not self.spreadsheet_id:
             raise LeadsRepoError("GOOGLE_SHEETS_ID is not configured.")
@@ -106,14 +117,14 @@ class LeadsRepository:
                 f"Google credentials file not found: {self.credentials_file}"
             )
         try:
-            creds = Credentials.from_service_account_file(
-                str(self.credentials_file), scopes=SCOPES
-            )
-            client = gspread.authorize(creds)
-            sheet = client.open_by_key(self.spreadsheet_id)
-            ws = sheet.worksheet("Leads")
-            if not ws.row_values(1):
-                ws.append_row(LEADS_HEADERS, value_input_option="USER_ENTERED")
+            try:
+                ws = self._get_worksheet()
+            except Exception:
+                ws = self._get_worksheet(force_reauth=True)
+            if not self._headers_ensured:
+                if not ws.row_values(1):
+                    ws.append_row(LEADS_HEADERS, value_input_option="USER_ENTERED")
+                self._headers_ensured = True
             ws.append_row(lead.to_sheet_row(), value_input_option="USER_ENTERED")
         except Exception as exc:
             raise LeadsRepoError(

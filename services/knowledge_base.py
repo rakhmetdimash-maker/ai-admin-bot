@@ -39,6 +39,20 @@ class PriceItem(BaseModel):
     def display_price(self) -> str:
         return self.price_label or f"{self.price_kzt:,} ₸".replace(",", " ")
 
+    def allowed_item_prices_kzt(self) -> set[int]:
+        """All legitimate KZT price variants for this single service item."""
+        vals: set[int] = set()
+        if self.price_kzt > 0:
+            vals.add(self.price_kzt)
+        for text in (self.price_label, self.notes):
+            for match in _PRICE_NUMBER_RE.findall(text or ""):
+                digits = re.sub(r"[\s\u00a0]+", "", match)
+                if digits.isdigit():
+                    val = int(digits)
+                    if val >= 1000:
+                        vals.add(val)
+        return vals
+
 
 class FaqItem(BaseModel):
     topic: str = ""
@@ -199,6 +213,7 @@ class KnowledgeBaseService:
         self._time_fn = time_fn or time.monotonic
         self._cache: KnowledgeBaseData | None = None
         self._cached_at: float = 0.0
+        self._gspread_client: gspread.Client | None = None
 
     def get_kb(self, force_reload: bool = False) -> KnowledgeBaseData:
         now = self._time_fn()
@@ -232,6 +247,17 @@ class KnowledgeBaseService:
             ) from exc
         return self._build_kb(raw.get("prices", []), raw.get("faq", []))
 
+    def _fetch_worksheets(self, *, force_reauth: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if force_reauth or self._gspread_client is None:
+            creds = Credentials.from_service_account_file(
+                str(self.credentials_file), scopes=SCOPES
+            )
+            self._gspread_client = gspread.authorize(creds)
+        sheet = self._gspread_client.open_by_key(self.spreadsheet_id)
+        prices_rows = sheet.worksheet("Prices").get_all_records()
+        faq_rows = sheet.worksheet("FAQ").get_all_records()
+        return prices_rows, faq_rows
+
     def _load_sheets(self) -> KnowledgeBaseData:
         if not self.spreadsheet_id:
             raise KnowledgeBaseError("GOOGLE_SHEETS_ID is not configured.")
@@ -240,13 +266,10 @@ class KnowledgeBaseService:
                 f"Google credentials file not found: {self.credentials_file}"
             )
         try:
-            creds = Credentials.from_service_account_file(
-                str(self.credentials_file), scopes=SCOPES
-            )
-            client = gspread.authorize(creds)
-            sheet = client.open_by_key(self.spreadsheet_id)
-            prices_rows = sheet.worksheet("Prices").get_all_records()
-            faq_rows = sheet.worksheet("FAQ").get_all_records()
+            try:
+                prices_rows, faq_rows = self._fetch_worksheets()
+            except Exception:
+                prices_rows, faq_rows = self._fetch_worksheets(force_reauth=True)
         except Exception as exc:
             raise KnowledgeBaseError(
                 f"Failed to load Knowledge Base from Google Sheets: {exc}"

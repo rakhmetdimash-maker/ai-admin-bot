@@ -205,7 +205,8 @@ def format_services_canonical(items: list[PriceItem], lang: Language = "ru") -> 
 
 _CANCEL_RE = re.compile(
     r"(?:"
-    r"\bотмен(?:и|ите|ить|а|яю|яйте|ить\s+бы)\b"
+    r"\bотмен(?:и|ите|ить|яю|яйте|ить\s+бы)\b"
+    r"|\bотмена\s+(?:моей\s+)?(?:запис\w*|заявк\w*)"
     r"|\bотказ(?:ываюсь|аться)\s+от\s+(?:запис\w*|заявк\w*)"
     r"|\b(?:убери(?:те)?|удали(?:те)?)\s+(?:мою\s+)?(?:запис\w*|заявк\w*)"
     r"|\bне\s+(?:смогу\s+)?приед\w+|\bне\s+смогу\s+приехать\b"
@@ -214,6 +215,13 @@ _CANCEL_RE = re.compile(
     r"|\bөтінімді\s+болдырма\w*"
     r"|\bболдырмаңыз\b"
     r"|\bкеле\s+алмаймын\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_CANCEL_FAQ_POLICY_RE = re.compile(
+    r"(?:"
+    r"\b(?:если|егер|в\s+случае|бесплатн\w*|платн\w*|тегін|ақылы|штраф\w*|услови\w*|правил\w*|шарт\w*|за\s+сколько)\b"
     r")",
     re.IGNORECASE,
 )
@@ -234,6 +242,8 @@ _RESCHEDULE_RE = re.compile(
 def detect_cancel_or_reschedule(text: str) -> str | None:
     """Return escalation reason if client asks to cancel or reschedule a booking, else None."""
     if not text:
+        return None
+    if "?" in text and _CANCEL_FAQ_POLICY_RE.search(text):
         return None
     if _CANCEL_RE.search(text):
         return "Запрос клиента на отмену записи"
@@ -258,11 +268,29 @@ _POST_LEAD_MODIFICATION_RE = re.compile(
 )
 
 
+_POST_LEAD_POLITE_NO_RE = re.compile(
+    r"^\s*(?:нет|неа|жоқ|жок)"
+    r"(?:[\s,!.)…]+(?:спасибо|благодар\w*|рахмет|рақмет|всё|все|больше|вопросов|нет|ничего|не\s+нужно|не\s+надо|ок\b|хорошо|ладно|понятно|түсінікті|бәрі|керек\s+емес))*"
+    r"\s*[.!)…]*\s*$",
+    re.IGNORECASE,
+)
+
+_POST_LEAD_IMPERATIVE_MOD_RE = re.compile(
+    r"\b(?:поменяйте|измените|исправьте|уберите|добавьте|өзгертіңіз|ауыстырыңыз|алып\s+тастаңыз)\b",
+    re.IGNORECASE,
+)
+
+
 def detect_post_lead_modification(text: str) -> bool:
     """Return True if message looks like a correction/change to an already submitted lead."""
     if not text or not text.strip():
         return False
-    return bool(_POST_LEAD_MODIFICATION_RE.search(text.strip()))
+    stripped = text.strip()
+    if _POST_LEAD_POLITE_NO_RE.match(stripped):
+        return False
+    if "?" in stripped and not _POST_LEAD_IMPERATIVE_MOD_RE.search(stripped):
+        return False
+    return bool(_POST_LEAD_MODIFICATION_RE.search(stripped))
 
 
 # --- Preferred time validation (past date/time & outside KB work hours) ---
@@ -834,12 +862,38 @@ _PRICE_IN_REPLY_RE = re.compile(
 )
 
 
+def _valid_multi_service_sums(
+    reply_text: str, kb: KnowledgeBaseData, cited_allowed: list[int]
+) -> set[int]:
+    """Compute legitimate total sums when a reply quotes or names multiple KB services."""
+    from itertools import combinations, product
+
+    sums: set[int] = set()
+    unique_cited = sorted(set(cited_allowed))
+    for r in range(2, min(len(unique_cited), 4) + 1):
+        for combo in combinations(unique_cited, r):
+            sums.add(sum(combo))
+
+    matched_items = match_services_in_kb(reply_text, kb)
+    if len(matched_items) >= 2:
+        price_sets = [
+            sorted(it.allowed_item_prices_kzt())
+            for it in matched_items[:4]
+            if it.allowed_item_prices_kzt()
+        ]
+        for r in range(2, len(price_sets) + 1):
+            for subset in combinations(price_sets, r):
+                for prod in product(*subset):
+                    sums.add(sum(prod))
+    return sums
+
+
 def validate_prices_in_reply(
     reply_text: str, kb: KnowledgeBaseData
 ) -> tuple[bool, list[int]]:
-    """Verify every KZT price mentioned in `reply_text` exists in `kb`."""
+    """Verify every KZT price mentioned in `reply_text` exists in `kb` (or is an exact multi-service sum)."""
     allowed = kb.allowed_prices_kzt()
-    unauthorized: list[int] = []
+    extracted: list[int] = []
 
     for match in _PRICE_IN_REPLY_RE.finditer(reply_text or ""):
         raw_full, raw_thousands = match.group(1), match.group(2)
@@ -850,8 +904,12 @@ def validate_prices_in_reply(
         else:
             continue
 
-        if val >= 1000 and val not in allowed:
-            unauthorized.append(val)
+        if val >= 1000:
+            extracted.append(val)
+
+    cited_allowed = [v for v in extracted if v in allowed]
+    valid_sums = _valid_multi_service_sums(reply_text or "", kb, cited_allowed)
+    unauthorized = [v for v in extracted if v not in allowed and v not in valid_sums]
 
     return len(unauthorized) == 0, unauthorized
 

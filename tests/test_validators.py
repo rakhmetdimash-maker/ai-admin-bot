@@ -326,6 +326,71 @@ def test_normalize_in_n_days_and_has_explicit_date() -> None:
     assert has_explicit_date("запиши меня на автомойку на 10 утра дима +77234253765", now_dt) is False
 
 
+@pytest.mark.parametrize(
+    "benign_text",
+    [
+        "Нет, спасибо!",
+        "Нет, вопросов больше нет.",
+        "Жоқ, рахмет!",
+        "Ой, а у вас парковка есть?",
+        "А только по записи принимаете?",
+    ],
+)
+def test_post_lead_modification_ignores_polite_no_and_faq_questions(
+    benign_text: str,
+) -> None:
+    assert detect_post_lead_modification(benign_text) is False
+
+
+@pytest.mark.parametrize(
+    "policy_question",
+    [
+        "А отмена бесплатная?",
+        "Если пойдёт дождь, можно будет перенести запись?",
+        "Какие условия отмены записи?",
+    ],
+)
+def test_cancel_or_reschedule_ignores_policy_faq_questions(
+    policy_question: str,
+) -> None:
+    assert detect_cancel_or_reschedule(policy_question) is None
+
+
+def test_validate_prices_allows_multi_service_totals_but_blocks_fake_discounts(kb) -> None:
+    # Cited prices + exact sum (15 000 + 45 000 = 60 000)
+    ok1, bad1 = validate_prices_in_reply(
+        "Мойка стоит 15 000 ₸, химчистка седана — 45 000 ₸, итого 60 000 ₸.",
+        kb,
+    )
+    assert ok1 is True and bad1 == []
+
+    # Named services without repeating unit prices (15 000 + 55 000 = 70 000 for SUV)
+    ok2, bad2 = validate_prices_in_reply(
+        "Комплексная детейлинг-мойка и полная химчистка салона на кроссовер вместе выйдут 70 000 ₸.",
+        kb,
+    )
+    assert ok2 is True and bad2 == []
+
+    # Hallucinated discount for a single service is still blocked
+    ok3, bad3 = validate_prices_in_reply(
+        "Сделаем химчистку салона со скидкой за 39 000 ₸!",
+        kb,
+    )
+    assert ok3 is False and bad3 == [39000]
+
+
+def test_sqlite_memory_enables_wal_mode(tmp_path) -> None:
+    from core.memory import ConversationMemory
+
+    mem = ConversationMemory(tmp_path / "wal_test.db")
+    with mem._connect() as conn:
+        mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(mode).lower() == "wal"
 
 
 
+
+
+def test_my_phone_check():
+    assert normalize_kz_phone("8 747 123 45 67") == "+77471234567"
+    assert normalize_kz_phone("+7 700 770 07 70") is None
