@@ -1126,6 +1126,28 @@ def sanitize_free_slot_promise(reply_text: str, lang: Language) -> tuple[str, bo
     return " ".join(rebuilt).strip() or safe_note, True
 
 
+# --- Input & Draft Field Sanitization (anti-Prompt-Injection / length bounds) ---
+
+MAX_USER_MESSAGE_CHARS = 1500
+MAX_LEAD_NAME_CHARS = 80
+MAX_LEAD_PHONE_CHARS = 32
+MAX_LEAD_SERVICE_CHARS = 250
+MAX_LEAD_TIME_CHARS = 120
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def sanitize_draft_field(raw: str | None, max_len: int) -> str | None:
+    """Strip control characters/newlines, collapse whitespace, and cap field length."""
+    if raw is None:
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub(" ", raw)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return None
+    return cleaned[:max_len]
+
+
 # --- Complete Lead Validation in Code ---
 
 
@@ -1151,9 +1173,17 @@ def validate_lead_completeness(
     missing: list[str] = []
     invalid: list[str] = []
 
-    name = (draft.name or "").strip()
-    if len(re.findall(r"[a-zа-яёәғқңөұүһі]", name, re.IGNORECASE)) < 2:
+    raw_name = (draft.name or "").strip()
+    clean_name = sanitize_draft_field(raw_name, MAX_LEAD_NAME_CHARS) or ""
+    if not raw_name:
         missing.append("name")
+    elif (
+        len(raw_name) > MAX_LEAD_NAME_CHARS
+        or "\n" in raw_name
+        or "\r" in raw_name
+        or len(re.findall(r"[a-zа-яёәғқңөұүһі]", clean_name, re.IGNORECASE)) < 2
+    ):
+        invalid.append("name")
 
     norm_phone = normalize_kz_phone(draft.phone)
     if not draft.phone or not draft.phone.strip():
@@ -1170,14 +1200,17 @@ def validate_lead_completeness(
     elif not canonical_service:
         invalid.append("service")
 
-    time_check = validate_preferred_time(draft.preferred_time, now, kb.work_hours)
+    raw_time = (draft.preferred_time or "").strip()
+    time_check = validate_preferred_time(raw_time, now, kb.work_hours)
     norm_time: str | None = None
-    if not draft.preferred_time or not draft.preferred_time.strip():
+    if not raw_time:
         missing.append("preferred_time")
-    elif not time_check.is_valid:
+    elif len(raw_time) > MAX_LEAD_TIME_CHARS or not time_check.is_valid:
         invalid.append("preferred_time")
     else:
-        norm_time = normalize_preferred_time(draft.preferred_time, now)
+        norm_time = sanitize_draft_field(
+            normalize_preferred_time(raw_time, now), MAX_LEAD_TIME_CHARS
+        )
 
     is_complete = not missing and not invalid
     return LeadValidationResult(

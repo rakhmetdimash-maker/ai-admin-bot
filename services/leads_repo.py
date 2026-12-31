@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -68,14 +71,16 @@ class LeadsRepository:
         self.credentials_file = Path(credentials_file)
         self._gspread_client: gspread.Client | None = None
         self._headers_ensured: bool = False
+        self._lock = threading.Lock()
 
     def save_lead(self, lead: LeadRecord) -> None:
-        if self.use_mock:
-            self._save_mock(lead)
-        else:
-            self._save_sheet(lead)
+        with self._lock:
+            if self.use_mock:
+                self._save_mock_locked(lead)
+            else:
+                self._save_sheet_locked(lead)
 
-    def list_mock_leads(self) -> list[dict[str, Any]]:
+    def _read_mock_leads_locked(self) -> list[dict[str, Any]]:
         if not self.mock_leads_path.exists():
             return []
         raw = self.mock_leads_path.read_text(encoding="utf-8").strip()
@@ -84,18 +89,34 @@ class LeadsRepository:
         data = json.loads(raw)
         return data if isinstance(data, list) else []
 
-    def _save_mock(self, lead: LeadRecord) -> None:
+    def list_mock_leads(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return self._read_mock_leads_locked()
+
+    def _save_mock_locked(self, lead: LeadRecord) -> None:
+        tmp_name: str | None = None
         try:
             self.mock_leads_path.parent.mkdir(parents=True, exist_ok=True)
-            leads = self.list_mock_leads()
+            leads = self._read_mock_leads_locked()
             leads.append(lead.model_dump())
-            tmp_path = self.mock_leads_path.with_suffix(".tmp")
-            tmp_path.write_text(
-                json.dumps(leads, ensure_ascii=False, indent=2),
+            with tempfile.NamedTemporaryFile(
+                mode="w",
                 encoding="utf-8",
-            )
-            tmp_path.replace(self.mock_leads_path)
+                dir=self.mock_leads_path.parent,
+                prefix=".mock_leads_",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_name = tmp_file.name
+                json.dump(leads, tmp_file, ensure_ascii=False, indent=2)
+            os.replace(tmp_name, self.mock_leads_path)
+            tmp_name = None
         except Exception as exc:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
             raise LeadsRepoError(
                 f"Failed to write mock lead to {self.mock_leads_path}: {exc}"
             ) from exc
@@ -109,7 +130,7 @@ class LeadsRepository:
         sheet = self._gspread_client.open_by_key(self.spreadsheet_id)
         return sheet.worksheet("Leads")
 
-    def _save_sheet(self, lead: LeadRecord) -> None:
+    def _save_sheet_locked(self, lead: LeadRecord) -> None:
         if not self.spreadsheet_id:
             raise LeadsRepoError("GOOGLE_SHEETS_ID is not configured.")
         if not self.credentials_file.exists():
