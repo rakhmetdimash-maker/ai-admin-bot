@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from html import escape
 from typing import Any, Awaitable, Callable
 
@@ -14,6 +15,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import Message
 
 from channels.base import (
+    TELEGRAM_MAX_MESSAGE_LEN,
     BaseChannel,
     format_error_alert,
     format_escalation_alert,
@@ -21,29 +23,83 @@ from channels.base import (
 )
 from core.agent import AdminAgent
 from core.schemas import IncomingMessage
+from core.validators import MAX_USER_MESSAGE_CHARS
 
 logger = logging.getLogger(__name__)
 
+TELEGRAM_SAFE_CHUNK_LEN = 4000
+
+
+def split_telegram_chunks(text: str, max_len: int = TELEGRAM_SAFE_CHUNK_LEN) -> list[str]:
+    """Split text into chunks safely below Telegram's 4096-character limit."""
+    if not text:
+        return []
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for line in text.split("\n"):
+        while len(line) > max_len:
+            if current:
+                chunks.append("\n".join(current))
+                current = []
+                current_len = 0
+            chunks.append(line[:max_len])
+            line = line[max_len:]
+
+        added_len = len(line) + (1 if current else 0)
+        if current and current_len + added_len > max_len:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += added_len
+
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
+
 
 class MessageDebouncer:
-    """Coalesces rapid consecutive messages from the same user within `delay_seconds` into one turn."""
+    """Coalesces rapid consecutive messages from the same user within bounded batch/time limits."""
 
-    def __init__(self, delay_seconds: float = 2.5) -> None:
+    def __init__(
+        self,
+        delay_seconds: float = 2.5,
+        *,
+        max_batch_size: int = 5,
+        max_wait_seconds: float = 8.0,
+        max_merged_chars: int = MAX_USER_MESSAGE_CHARS,
+    ) -> None:
         self.delay_seconds = delay_seconds
+        self.max_batch_size = max(1, max_batch_size)
+        self.max_wait_seconds = max(delay_seconds, max_wait_seconds)
+        self.max_merged_chars = max_merged_chars
         self._buffers: dict[str, list[tuple[IncomingMessage, Any]]] = {}
+        self._first_seen: dict[str, float] = {}
         self._timers: dict[str, asyncio.Task[None]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     @staticmethod
-    def merge_batch(batch: list[tuple[IncomingMessage, Any]]) -> tuple[IncomingMessage, Any]:
+    def merge_batch(
+        batch: list[tuple[IncomingMessage, Any]],
+        max_merged_chars: int = MAX_USER_MESSAGE_CHARS,
+    ) -> tuple[IncomingMessage, Any]:
         texts = [item.text.strip() for item, _ in batch if item.text and item.text.strip()]
+        joined = "\n".join(texts)
+        if max_merged_chars > 0 and len(joined) > max_merged_chars:
+            joined = joined[:max_merged_chars]
         has_media = any(item.has_media for item, _ in batch)
         media_type = next((item.media_type for item, _ in batch if item.has_media and item.media_type), None)
         last_incoming, last_ctx = batch[-1]
         merged = IncomingMessage(
             channel=last_incoming.channel,
             user_id=last_incoming.user_id,
-            text="\n".join(texts),
+            text=joined,
             user_name=last_incoming.user_name,
             username=last_incoming.username,
             profile_url=last_incoming.profile_url,
@@ -59,30 +115,54 @@ class MessageDebouncer:
         on_flush: Callable[[IncomingMessage, Any], Awaitable[None]],
     ) -> None:
         uid = incoming.user_id
-        self._buffers.setdefault(uid, []).append((incoming, context))
+        now_mono = time.monotonic()
+        buf = self._buffers.setdefault(uid, [])
+        if not buf:
+            self._first_seen[uid] = now_mono
+        buf.append((incoming, context))
 
         prev_task = self._timers.get(uid)
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
 
+        elapsed = now_mono - self._first_seen.get(uid, now_mono)
+        force_immediate = (
+            len(buf) >= self.max_batch_size or elapsed >= self.max_wait_seconds
+        )
+        wait_delay = (
+            0.0
+            if force_immediate
+            else min(self.delay_seconds, max(0.0, self.max_wait_seconds - elapsed))
+        )
+
         async def _delayed_flush() -> None:
             try:
-                await asyncio.sleep(self.delay_seconds)
+                if wait_delay > 0:
+                    await asyncio.sleep(wait_delay)
             except asyncio.CancelledError:
                 return
 
             batch = self._buffers.pop(uid, [])
+            self._first_seen.pop(uid, None)
             self._timers.pop(uid, None)
             if not batch:
                 return
 
-            merged, last_ctx = self.merge_batch(batch)
+            merged, last_ctx = self.merge_batch(batch, self.max_merged_chars)
             lock = self._locks.setdefault(uid, asyncio.Lock())
-            async with lock:
-                try:
-                    await on_flush(merged, last_ctx)
-                except Exception:
-                    logger.exception("Error while processing debounced batch for user %s", uid)
+            try:
+                async with lock:
+                    try:
+                        await on_flush(merged, last_ctx)
+                    except Exception:
+                        logger.exception("Error while processing debounced batch for user %s", uid)
+            finally:
+                if (
+                    uid not in self._buffers
+                    and uid not in self._timers
+                    and not lock.locked()
+                ):
+                    self._locks.pop(uid, None)
 
         self._timers[uid] = asyncio.create_task(_delayed_flush())
 
@@ -92,6 +172,8 @@ class MessageDebouncer:
                 task.cancel()
         self._timers.clear()
         self._buffers.clear()
+        self._first_seen.clear()
+        self._locks.clear()
 
 
 def build_incoming_from_telegram(message: Message) -> IncomingMessage | None:
@@ -184,6 +266,9 @@ class TelegramChannel(BaseChannel):
                 )
                 return
 
+            if message.chat.type != "private":
+                return
+
             await message.answer(
                 "Здравствуйте! Сәлеметсіз бе! 👋\n"
                 "Я ИИ-администратор детейлинг-студии. Подскажу цены, график работы и помогу оформить заявку на русском или казахском."
@@ -204,7 +289,9 @@ class TelegramChannel(BaseChannel):
                 )
             except Exception as exc:
                 logger.exception("Admin /reload failed")
-                await message.answer(f"❌ Не удалось обновить базу знаний: <code>{escape(str(exc))}</code>")
+                await message.answer(
+                    f"❌ Не удалось обновить базу знаний: <code>{escape(str(exc)[:300])}</code>"
+                )
 
         @self.router.message(Command(commands=["resume", "unmute"]))
         async def cmd_resume(message: Message, command: CommandObject) -> None:
@@ -219,11 +306,11 @@ class TelegramChannel(BaseChannel):
             )
             if unmuted:
                 await message.answer(
-                    f"▶️ Бот снова активен в чате с пользователем <code>{escape(target_id)}</code>."
+                    f"▶️ Бот снова активен в чате с пользователем <code>{escape(target_id[:64])}</code>."
                 )
             else:
                 await message.answer(
-                    f"ℹ️ Пользователь <code>{escape(target_id)}</code> не находился в режиме молчания."
+                    f"ℹ️ Пользователь <code>{escape(target_id[:64])}</code> не находился в режиме молчания."
                 )
 
         @self.router.message(Command("muted"))
@@ -236,19 +323,20 @@ class TelegramChannel(BaseChannel):
             if not muted_rows:
                 await message.answer("✅ Сейчас нет чатов на паузе.")
                 return
-            lines = ["⏸ <b>Чаты на паузе после эскалации:</b>"]
+            entries = ["⏸ <b>Чаты на паузе после эскалации:</b>"]
             for row in muted_rows:
-                uid = row["user_id"]
-                name = row.get("client_name") or "без имени"
-                uname = f" (@{row['username']})" if row.get("username") else ""
-                phone = f", {row['phone']}" if row.get("phone") else ""
-                reason = row.get("escalation_reason") or "—"
-                lines.append(
+                uid = str(row["user_id"])[:64]
+                name = str(row.get("client_name") or "без имени")[:120]
+                uname = f" (@{str(row['username'])[:64]})" if row.get("username") else ""
+                phone = f", {str(row['phone'])[:32]}" if row.get("phone") else ""
+                reason = str(row.get("escalation_reason") or "—")[:240]
+                entries.append(
                     f"• <code>{escape(uid)}</code> — {escape(name)}{escape(uname)}{escape(phone)}\n"
                     f"  Причина: {escape(reason)}\n"
                     f"  Вернуть: <code>/resume {escape(uid)}</code>"
                 )
-            await message.answer("\n".join(lines))
+            for chunk in split_telegram_chunks("\n".join(entries)):
+                await message.answer(chunk)
 
         @self.router.message(Command("retry_leads"))
         async def cmd_retry_leads(message: Message) -> None:
@@ -263,7 +351,8 @@ class TelegramChannel(BaseChannel):
             result = await asyncio.to_thread(self.agent.handle_message, incoming)
 
             if result.reply_text:
-                await message.answer(escape(result.reply_text))
+                for chunk in split_telegram_chunks(escape(result.reply_text)):
+                    await message.answer(chunk)
 
             if result.lead_created is not None:
                 card = format_lead_card(
@@ -279,9 +368,12 @@ class TelegramChannel(BaseChannel):
             if result.error_alert is not None:
                 await self.notify_admin(format_error_alert(result.error_alert))
 
-        @self.router.message(F.text | F.photo | F.video | F.voice | F.audio | F.document)
+        @self.router.message(
+            F.chat.type == "private",
+            F.text | F.photo | F.video | F.voice | F.audio | F.document,
+        )
         async def handle_client_message(message: Message) -> None:
-            # Ignore admin commands or unrecognized slash commands from admin chat
+            # Ignore slash commands
             if message.text and message.text.startswith("/"):
                 return
             incoming = build_incoming_from_telegram(message)
@@ -290,18 +382,21 @@ class TelegramChannel(BaseChannel):
             await self.debouncer.push(incoming, message, _process_incoming)
 
     async def send_message(self, user_id: str, text: str) -> None:
-        await self.bot.send_message(chat_id=int(user_id), text=escape(text))
+        for chunk in split_telegram_chunks(escape(text)):
+            await self.bot.send_message(chat_id=int(user_id), text=chunk)
 
     async def notify_admin(self, text: str) -> None:
         if self.admin_chat_id is None:
             logger.warning("ADMIN_CHAT_ID is not set; skipping admin notification.")
             return
         try:
-            await self.bot.send_message(
-                chat_id=self.admin_chat_id,
-                text=text,
-                disable_web_page_preview=True,
-            )
+            chunks = split_telegram_chunks(text, max_len=TELEGRAM_MAX_MESSAGE_LEN)
+            for chunk in chunks:
+                await self.bot.send_message(
+                    chat_id=self.admin_chat_id,
+                    text=chunk,
+                    disable_web_page_preview=True,
+                )
         except Exception:
             logger.exception("Failed to send notification to ADMIN_CHAT_ID=%s", self.admin_chat_id)
 

@@ -69,6 +69,7 @@ python main.py
 ### 1. Автотесты (`pytest`, без API-ключа — на фейковой LLM)
 
 ```bash
+pip install -r requirements-dev.txt
 pytest -v
 ```
 

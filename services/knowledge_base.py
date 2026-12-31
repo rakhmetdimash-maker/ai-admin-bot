@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -218,29 +219,38 @@ class KnowledgeBaseService:
         self._cache: KnowledgeBaseData | None = None
         self._cached_at: float = 0.0
         self._gspread_client: gspread.Client | None = None
+        self._lock = threading.Lock()
 
     def get_kb(self, force_reload: bool = False) -> KnowledgeBaseData:
-        now = self._time_fn()
-        if (
-            not force_reload
-            and self._cache is not None
-            and (now - self._cached_at) < self.cache_ttl_seconds
-        ):
-            return self._cache
+        with self._lock:
+            now = self._time_fn()
+            if (
+                not force_reload
+                and self._cache is not None
+                and (now - self._cached_at) < self.cache_ttl_seconds
+            ):
+                return self._cache
 
-        data = self._load_mock() if self.use_mock else self._load_sheets()
-        self._cache = data
-        self._cached_at = now
-        return data
+            data = self._load_mock() if self.use_mock else self._load_sheets()
+            self._cache = data
+            self._cached_at = now
+            return data
 
     def reload(self) -> KnowledgeBaseData:
         """Force cache invalidation and reload from source."""
-        self.invalidate()
-        return self.get_kb(force_reload=True)
+        with self._lock:
+            self._cache = None
+            self._cached_at = 0.0
+            now = self._time_fn()
+            data = self._load_mock() if self.use_mock else self._load_sheets()
+            self._cache = data
+            self._cached_at = now
+            return data
 
     def invalidate(self) -> None:
-        self._cache = None
-        self._cached_at = 0.0
+        with self._lock:
+            self._cache = None
+            self._cached_at = 0.0
 
     def _load_mock(self) -> KnowledgeBaseData:
         try:

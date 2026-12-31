@@ -16,8 +16,14 @@ from core.schemas import LeadData
 class ConversationMemory:
     """Persistent SQLite storage isolated from messenger channels."""
 
-    def __init__(self, db_path: Path | str = Path("data/bot.db")) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = Path("data/bot.db"),
+        *,
+        max_stored_messages_per_user: int = 50,
+    ) -> None:
         self.db_path = Path(db_path)
+        self.max_stored_messages_per_user = max_stored_messages_per_user
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
@@ -30,6 +36,23 @@ class ConversationMemory:
             conn.execute("PRAGMA busy_timeout = 15000;")
             with conn:
                 yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _connect_immediate(self) -> Iterator[sqlite3.Connection]:
+        """Open an explicit BEGIN IMMEDIATE transaction to prevent check-then-insert races."""
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield conn
+                conn.execute("COMMIT;")
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
         finally:
             conn.close()
 
@@ -108,6 +131,26 @@ class ConversationMemory:
                 """,
                 (channel, user_id, role, text, created_at),
             )
+            if self.max_stored_messages_per_user > 0:
+                conn.execute(
+                    """
+                    DELETE FROM messages
+                    WHERE channel = ? AND user_id = ?
+                      AND id NOT IN (
+                          SELECT id FROM messages
+                          WHERE channel = ? AND user_id = ?
+                          ORDER BY id DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (
+                        channel,
+                        user_id,
+                        channel,
+                        user_id,
+                        self.max_stored_messages_per_user,
+                    ),
+                )
 
     def get_recent_messages(
         self,
@@ -305,11 +348,13 @@ class ConversationMemory:
         now: datetime,
         window_minutes: int = 60,
     ) -> tuple[int | None, bool]:
-        """Insert a new lead submission unless the same `(phone, service, preferred_time)` exists within the window.
+        """Atomically insert a new lead submission unless the same user already submitted
+        identical `(phone, service, preferred_time)` within `window_minutes`.
 
         Returns `(submission_id, is_duplicate)`.
         """
         import json
+        import uuid
 
         cutoff = (now - timedelta(minutes=window_minutes)).isoformat()
         norm_phone = phone.strip()
@@ -328,7 +373,7 @@ class ConversationMemory:
             ).encode("utf-8")
         ).hexdigest()
 
-        with self._connect() as conn:
+        with self._connect_immediate() as conn:
             existing = conn.execute(
                 """
                 SELECT id FROM lead_submissions
@@ -344,9 +389,9 @@ class ConversationMemory:
             recent_rows = conn.execute(
                 """
                 SELECT payload_json FROM lead_submissions
-                WHERE created_at >= ?
+                WHERE channel = ? AND user_id = ? AND created_at >= ?
                 """,
-                (cutoff,),
+                (channel, user_id, cutoff),
             ).fetchall()
             for row in recent_rows:
                 try:
@@ -363,7 +408,7 @@ class ConversationMemory:
                 ):
                     return None, True
 
-            dedup_key = f"{exact_sig}:{int(now.timestamp())}"
+            dedup_key = f"{exact_sig}:{int(now.timestamp())}:{uuid.uuid4().hex[:8]}"
             cursor = conn.execute(
                 """
                 INSERT INTO lead_submissions (

@@ -1278,6 +1278,134 @@ def test_explicit_different_date_same_phone_service_time_is_not_duplicate(
     assert len(repo.list_mock_leads()) == 2
 
 
+def test_input_truncation_and_per_user_rate_limiting(tmp_path: Path) -> None:
+    now_t = [datetime(2026, 12, 29, 12, 0, 0, tzinfo=ALMATY)]
+    ok_resp = AgentResponse(
+        reply_text="Работаем с 09:00 до 21:00.",
+        detected_lang="ru",
+        intent="faq",
+    )
+    llm = QueueFakeLLM([ok_resp, ok_resp, ok_resp])
+    agent, memory, _ = _make_agent(tmp_path, llm, now_dt=now_t[0])
+    agent.max_message_chars = 100
+    agent.max_user_requests_per_minute = 2
+    agent._now_fn = lambda: now_t[0]
+
+    r1 = agent.handle_message(IncomingMessage(user_id="u_flood", text="А" * 250))
+    assert "input_truncated" in r1.validation_notes
+    assert len(llm.calls[0]["user_message"]) == 100
+
+    r2 = agent.handle_message(IncomingMessage(user_id="u_flood", text="Второй запрос"))
+    assert r2.reply_text is not None
+
+    # 3rd request within same minute is rate-limited before calling LLM
+    r3 = agent.handle_message(IncomingMessage(user_id="u_flood", text="Третий запрос"))
+    assert "user_rate_limited" in r3.validation_notes
+    assert r3.reply_text is not None
+    assert r3.is_muted is False and memory.is_muted("telegram", "u_flood") is False
+    assert len(llm.calls) == 2
+
+    # 4th immediate flood request is silently dropped (notice throttled)
+    r4 = agent.handle_message(IncomingMessage(user_id="u_flood", text="Четвёртый запрос"))
+    assert "user_rate_limited" in r4.validation_notes
+    assert r4.reply_text is None
+    assert len(llm.calls) == 2
+
+
+def test_debouncer_flushes_on_max_batch_size_and_cleans_up_locks() -> None:
+    import asyncio
+    from channels.telegram_bot import MessageDebouncer
+
+    async def _run() -> tuple[list[IncomingMessage], int]:
+        debouncer = MessageDebouncer(
+            delay_seconds=5.0,
+            max_batch_size=3,
+            max_wait_seconds=5.0,
+            max_merged_chars=50,
+        )
+        flushed: list[IncomingMessage] = []
+
+        async def _on_flush(msg: IncomingMessage, ctx: Any) -> None:
+            flushed.append(msg)
+
+        for idx in range(3):
+            await debouncer.push(
+                IncomingMessage(user_id="u_spam", text=f"сообщение-{idx}-длинный-текст"),
+                None,
+                _on_flush,
+            )
+        await asyncio.sleep(0.05)
+        return flushed, len(debouncer._locks)
+
+    batches, remaining_locks = asyncio.run(_run())
+    assert len(batches) == 1
+    assert len(batches[0].text) <= 50
+    assert remaining_locks == 0
+
+
+def test_cross_user_phone_submission_does_not_block_real_user_and_concurrent_saves_succeed(
+    tmp_path: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    lead_resp = AgentResponse(
+        reply_text="Ок",
+        detected_lang="ru",
+        intent="booking",
+        lead_data=LeadData(
+            name="Азамат",
+            phone="+77019998877",
+            service="Комплексная детейлинг-мойка (3 фазы)",
+            preferred_time="завтра в 15:00",
+        ),
+        is_lead_complete=True,
+    )
+    llm = QueueFakeLLM([lead_resp, lead_resp])
+    agent, memory, repo = _make_agent(tmp_path, llm)
+
+    # Attacker submits a booking with victim's phone
+    r_attacker = agent.handle_message(
+        IncomingMessage(user_id="attacker_1", text="Мойка завтра в 15:00, Азамат +77019998877")
+    )
+    assert r_attacker.lead_created is not None
+
+    # Real owner of the phone submits from their own user_id -> must NOT be blocked
+    r_victim = agent.handle_message(
+        IncomingMessage(user_id="victim_2", text="Мойка завтра в 15:00, Азамат +77019998877")
+    )
+    assert r_victim.lead_duplicate is False
+    assert r_victim.lead_created is not None
+
+    # Concurrent mock_leads writes must not lose records or race on temp files
+    par_repo = LeadsRepository(use_mock=True, mock_leads_path=tmp_path / "parallel_leads.json")
+
+    def _write_one(i: int) -> None:
+        par_repo.save_lead(
+            LeadRecord(
+                created_at="2026-12-30 21:00:00",
+                channel="telegram",
+                user_id=f"u_{i}",
+                name=f"Клиент {i}",
+                phone="+77011234567",
+                service="Мойка",
+                preferred_time="31.12.2026, 15:00",
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_write_one, range(20)))
+    assert len(par_repo.list_mock_leads()) == 20
+
+    # SQLite message pruning keeps table bounded to max_stored_messages_per_user
+    pruned_mem = ConversationMemory(tmp_path / "prune.db", max_stored_messages_per_user=12)
+    for i in range(30):
+        pruned_mem.add_message("telegram", "u_prune", "user", f"msg {i}", "2026-12-30T12:00:00")
+    all_kept = pruned_mem.get_recent_messages("telegram", "u_prune", limit=100)
+    assert len(all_kept) == 12
+    assert all_kept[0]["text"] == "msg 18"
+    assert all_kept[-1]["text"] == "msg 29"
+
+
 
 
 

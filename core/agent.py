@@ -25,6 +25,11 @@ from core.schemas import (
     SystemErrorAlert,
 )
 from core.validators import (
+    MAX_LEAD_NAME_CHARS,
+    MAX_LEAD_PHONE_CHARS,
+    MAX_LEAD_SERVICE_CHARS,
+    MAX_LEAD_TIME_CHARS,
+    MAX_USER_MESSAGE_CHARS,
     check_impossible_date,
     detect_cancel_or_reschedule,
     detect_post_lead_modification,
@@ -38,6 +43,7 @@ from core.validators import (
     normalize_kz_phone,
     normalize_preferred_time,
     sanitize_booking_confirmation,
+    sanitize_draft_field,
     sanitize_free_slot_promise,
     sanitize_premature_lead_acceptance,
     validate_lead_completeness,
@@ -158,6 +164,12 @@ def _fallback_text(lang: Language) -> str:
     )
 
 
+def _user_rate_limit_text(lang: Language) -> str:
+    if lang == "kz":
+        return "Тым жиі хабарлама жіберілді. Өтінеміз, бір минут күтіп, қайта жазыңызшы."
+    return "Слишком много сообщений подряд. Пожалуйста, подождите минуту и напишите снова."
+
+
 def _missing_field_prompt(
     missing: list[str], invalid: list[str], lang: Language
 ) -> str:
@@ -167,6 +179,12 @@ def _missing_field_prompt(
             "Қазақстандық нөміріңізді жазыңызшы (мысалы, +7 701 123 45 67)."
             if lang == "kz"
             else "Похоже, номер телефона указан не полностью. Напишите, пожалуйста, номер в формате +7 7XX XXX XX XX."
+        )
+    if "name" in invalid:
+        return (
+            "Атыңызды қысқаша жазып жіберіңізші (мысалы, Айдос)."
+            if lang == "kz"
+            else "Напишите, пожалуйста, ваше имя коротко (например, Азамат)."
         )
     if "service" in invalid:
         return (
@@ -300,6 +318,8 @@ class AdminAgent:
         history_limit: int = 10,
         dedup_window_minutes: int = 60,
         rate_limit_cooldown_seconds: int = 60,
+        max_message_chars: int = MAX_USER_MESSAGE_CHARS,
+        max_user_requests_per_minute: int = 20,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.llm_client = llm_client
@@ -310,16 +330,69 @@ class AdminAgent:
         self.history_limit = history_limit
         self.dedup_window_minutes = dedup_window_minutes
         self.rate_limit_cooldown_seconds = rate_limit_cooldown_seconds
+        self.max_message_chars = max_message_chars
+        self.max_user_requests_per_minute = max_user_requests_per_minute
         self._now_fn = now_fn
         self._rate_limit_lock = threading.Lock()
         self._last_429_user_notice: dict[tuple[str, str], datetime] = {}
         self._last_429_admin_alert: datetime | None = None
+        self._user_request_timestamps: dict[tuple[str, str], list[datetime]] = {}
+        self._last_user_flood_notice: dict[tuple[str, str], datetime] = {}
 
     def _now(self) -> datetime:
         if self._now_fn is not None:
             dt = self._now_fn()
             return dt.astimezone(self.tz) if dt.tzinfo else dt.replace(tzinfo=self.tz)
         return datetime.now(self.tz)
+
+    def _prune_rate_tracking_locked(self, now: datetime) -> None:
+        window = max(60, self.rate_limit_cooldown_seconds)
+        expired_429 = [
+            k for k, ts in self._last_429_user_notice.items()
+            if (now - ts).total_seconds() >= window
+        ]
+        for k in expired_429:
+            self._last_429_user_notice.pop(k, None)
+
+        expired_flood = [
+            k for k, ts in self._last_user_flood_notice.items()
+            if (now - ts).total_seconds() >= window
+        ]
+        for k in expired_flood:
+            self._last_user_flood_notice.pop(k, None)
+
+        empty_req_keys: list[tuple[str, str]] = []
+        for k, timestamps in self._user_request_timestamps.items():
+            kept = [ts for ts in timestamps if 0 <= (now - ts).total_seconds() < 60.0]
+            if kept:
+                self._user_request_timestamps[k] = kept
+            else:
+                empty_req_keys.append(k)
+        for k in empty_req_keys:
+            self._user_request_timestamps.pop(k, None)
+
+    def _check_user_rate_limit(
+        self, channel: str, user_id: str, now: datetime
+    ) -> tuple[bool, bool]:
+        """Return `(is_allowed, should_send_notice)` under a 60s per-user sliding window."""
+        if self.max_user_requests_per_minute <= 0:
+            return True, False
+        key = (channel, user_id)
+        with self._rate_limit_lock:
+            self._prune_rate_tracking_locked(now)
+            recent = self._user_request_timestamps.get(key, [])
+            if len(recent) >= self.max_user_requests_per_minute:
+                last_notice = self._last_user_flood_notice.get(key)
+                should_notify = (
+                    last_notice is None
+                    or (now - last_notice).total_seconds() >= self.rate_limit_cooldown_seconds
+                )
+                if should_notify:
+                    self._last_user_flood_notice[key] = now
+                return False, should_notify
+            recent.append(now)
+            self._user_request_timestamps[key] = recent
+            return True, False
 
     def handle_message(self, msg: IncomingMessage) -> AgentResult:
         """Process one client message end-to-end with strict code-level guards."""
@@ -330,8 +403,26 @@ class AdminAgent:
         if self.memory.is_muted(msg.channel, msg.user_id):
             return AgentResult(reply_text=None, is_muted=True)
 
-        guessed_lang = guess_language(msg.text)
-        user_text = msg.text.strip()
+        pre_notes: list[str] = []
+        raw_stripped = (msg.text or "").strip()
+        if self.max_message_chars > 0 and len(raw_stripped) > self.max_message_chars:
+            raw_stripped = raw_stripped[: self.max_message_chars]
+            pre_notes.append("input_truncated")
+
+        guessed_lang = guess_language(raw_stripped)
+
+        allowed, should_notify_flood = self._check_user_rate_limit(
+            msg.channel, msg.user_id, now
+        )
+        if not allowed:
+            return AgentResult(
+                reply_text=_user_rate_limit_text(guessed_lang) if should_notify_flood else None,
+                is_muted=False,
+                detected_lang=guessed_lang,
+                validation_notes=[*pre_notes, "user_rate_limited"],
+            )
+
+        user_text = raw_stripped
         if msg.has_media:
             media_tag = f"[Клиент отправил {msg.media_type or 'медиа'}]"
             user_text = f"{media_tag} {user_text}".strip()
@@ -373,7 +464,7 @@ class AdminAgent:
                 intent="escalate",
                 escalation_alert=alert,
                 draft=draft,
-                validation_notes=["code_escalation:cancel_or_reschedule"],
+                validation_notes=[*pre_notes, "code_escalation:cancel_or_reschedule"],
             )
 
         # Code guard 0b: modification after a submitted lead (e.g. "Нет, в пятницу", "только химчистку")
@@ -430,7 +521,7 @@ class AdminAgent:
                     intent="escalate",
                     escalation_alert=alert,
                     draft=draft,
-                    validation_notes=["code_escalation:post_lead_modification"],
+                    validation_notes=[*pre_notes, "code_escalation:post_lead_modification"],
                 )
 
         # Load KB (transient error -> fallback + admin alert, DO NOT mute)
@@ -452,6 +543,7 @@ class AdminAgent:
                     error_detail=str(exc),
                     last_message=user_text,
                 ),
+                validation_notes=pre_notes,
             )
 
         history = self.memory.get_recent_messages(
@@ -479,10 +571,11 @@ class AdminAgent:
                 error_detail=str(exc),
                 last_message=user_text,
             )
-            err_notes: list[str] = []
+            err_notes: list[str] = list(pre_notes)
             if _is_rate_limit_429(exc):
                 user_key = (msg.channel, msg.user_id)
                 with self._rate_limit_lock:
+                    self._prune_rate_tracking_locked(now)
                     last_u = self._last_429_user_notice.get(user_key)
                     if last_u is not None and (now - last_u).total_seconds() < self.rate_limit_cooldown_seconds:
                         reply_out = None
@@ -508,7 +601,7 @@ class AdminAgent:
 
         lang: Language = llm_resp.detected_lang
         reply_text = llm_resp.reply_text.strip()
-        notes: list[str] = []
+        notes: list[str] = list(pre_notes)
         is_escalation = llm_resp.needs_human or llm_resp.intent == "escalate"
         is_booking = llm_resp.intent == "booking" and not is_escalation
 
@@ -706,6 +799,8 @@ class AdminAgent:
             else:
                 if "phone" in lead_check.invalid_fields:
                     merged_draft.phone = None
+                if "name" in lead_check.invalid_fields:
+                    merged_draft.name = None
                 # If LLM prematurely thought the lead was complete, gently ask for missing/invalid data
                 if llm_resp.is_lead_complete and time_check.is_valid:
                     notes.append(
@@ -717,6 +812,9 @@ class AdminAgent:
                 elif "phone" in lead_check.invalid_fields and time_check.is_valid:
                     notes.append("invalid_phone_detected")
                     reply_text = _missing_field_prompt([], ["phone"], lang)
+                elif "name" in lead_check.invalid_fields and time_check.is_valid:
+                    notes.append("invalid_name_detected")
+                    reply_text = _missing_field_prompt([], ["name"], lang)
 
                 # Code guard 5: never say "заявка принята" / "өтініміңіз қабылданды" before lead is saved
                 fallback_missing = _missing_field_prompt(
@@ -812,21 +910,27 @@ class AdminAgent:
         user_text: str,
         kb: KnowledgeBaseData,
     ) -> LeadData:
-        name = incoming.name.strip() if incoming.name and incoming.name.strip() else existing.name
+        raw_name = (
+            incoming.name.strip()
+            if incoming.name and incoming.name.strip()
+            else existing.name
+        )
+        # Preserve overlong raw length by capping slightly above MAX_LEAD_NAME_CHARS so validator can flag >80
+        name = sanitize_draft_field(raw_name, MAX_LEAD_NAME_CHARS + 1)
 
         raw_phone = incoming.phone if incoming.phone and incoming.phone.strip() else None
         if not raw_phone:
             raw_phone = extract_phone_from_text(user_text)
         if raw_phone:
             norm = normalize_kz_phone(raw_phone)
-            phone = norm if norm else raw_phone.strip()
+            phone = norm if norm else sanitize_draft_field(raw_phone, MAX_LEAD_PHONE_CHARS)
         else:
-            phone = existing.phone
+            phone = sanitize_draft_field(existing.phone, MAX_LEAD_PHONE_CHARS)
 
         raw_service = (
-            incoming.service.strip()
+            sanitize_draft_field(incoming.service, MAX_LEAD_SERVICE_CHARS)
             if incoming.service and incoming.service.strip()
-            else existing.service
+            else sanitize_draft_field(existing.service, MAX_LEAD_SERVICE_CHARS)
         )
         # Preserve ALL services if client listed multiple (unless replacing with "не X, а Y" / "вместо")
         has_replacement_negation = bool(
@@ -845,9 +949,9 @@ class AdminAgent:
             service = raw_service
 
         preferred_time = (
-            incoming.preferred_time.strip()
+            sanitize_draft_field(incoming.preferred_time, MAX_LEAD_TIME_CHARS)
             if incoming.preferred_time and incoming.preferred_time.strip()
-            else existing.preferred_time
+            else sanitize_draft_field(existing.preferred_time, MAX_LEAD_TIME_CHARS)
         )
 
         return LeadData(
